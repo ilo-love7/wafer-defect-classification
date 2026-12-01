@@ -70,6 +70,11 @@ C1, C2, C3 = "#1f3b73", "#d1495b", "#2a9d8f"
 
 CNN_EPOCHS = 10
 IMB_EPOCHS = 10
+#: One seed per strategy left the residual 0.046 macro-F1 spread uninterpretable,
+#: so each strategy is trained under all three.  Three is the minimum that
+#: yields a sample standard deviation; it is not enough for a significance test,
+#: and the report says so instead of quoting a p-value.
+IMB_SEEDS = (0, 1, 2)
 
 
 def save(fig, name: str) -> None:
@@ -161,36 +166,149 @@ def plot_augmentation(aug: dict) -> None:
     save(fig, "fig10_augmentation.png")
 
 
+def run_imbalance(maps, y, idx_tr, idx_va, idx_te, y_va, y_te) -> dict:
+    """Four imbalance treatments, each trained under every seed in ``IMB_SEEDS``.
+
+    The single-seed version of this sweep left a 0.046 macro-F1 spread between
+    best and worst, which is the same order as the run-to-run scatter of one
+    configuration - so it could not say whether the ranking was real. Repeating
+    it turns that into an answerable question: the seed spread is now measured,
+    and the report compares the between-strategy gap against it.
+
+    The 5,000-wafer subset and the resample draw are held fixed across seeds;
+    only the network initialisation and the batch order vary. That keeps the
+    comparison controlled, at the price of understating the uncertainty of the
+    resampled arm - the report says so rather than hiding it.
+    """
+    sub = np.random.default_rng(1).choice(idx_tr, size=min(5000, len(idx_tr)),
+                                          replace=False)
+    sub_y = y[sub]
+    counts_tr = np.bincount(sub_y, minlength=len(CLASSES)).astype(float)
+    weights = np.where(counts_tr > 0,
+                       counts_tr.sum() / (len(CLASSES) * np.maximum(counts_tr, 1)),
+                       0.0)
+
+    # oversampling: replicate minority samples up to a common target.  The
+    # target is capped because the majority class here is ~96 % of the data, so
+    # a naive "match the majority" resample would inflate the training set to
+    # 9x the subset and turn a 10-epoch comparison into an hour of CPU time.
+    # Classes above the cap are randomly subsampled instead, which makes this a
+    # combined over/under-sampling strategy - standard practice, and the report
+    # labels it as such.
+    RESAMPLE_CAP = 1500
+    rng = np.random.default_rng(2)
+    target = int(min(counts_tr.max(), RESAMPLE_CAP))
+    parts = []
+    for k in range(len(CLASSES)):
+        members = sub[sub_y == k]
+        if len(members) == 0:
+            continue
+        parts.append(rng.choice(members, size=target, replace=len(members) < target))
+    over = np.concatenate(parts)
+
+    variants: dict = {}
+    mean_curves: dict = {}
+    std_curves: dict = {}
+    for name, kwargs, train_idx in [
+        ("plain_ce", {}, sub),
+        ("class_weight", {"class_weight": weights}, sub),
+        ("balanced_resample", {}, over),
+        ("focal_loss", {"focal": True}, sub),
+    ]:
+        runs = []
+        for sd in IMB_SEEDS:
+            print(f"  imbalance variant: {name} (seed {sd})", flush=True)
+            snap: dict = {}
+
+            def _snap(epoch, model, store=snap):
+                # Snapshot test predictions at the old 6-epoch budget so the two
+                # budgets can be compared on the *test* set, not only on
+                # validation.
+                if epoch == 5:
+                    store["pred6"] = wmodels.predict_cnn(model, maps[idx_te])
+
+            m, h = wmodels.train_cnn(maps[train_idx], y[train_idx], maps[idx_va],
+                                     y_va, epochs=IMB_EPOCHS, batch_size=64,
+                                     seed=sd, on_epoch=_snap, **kwargs)
+            p = wmodels.predict_cnn(m, maps[idx_te])
+            p6 = snap["pred6"]
+            runs.append({
+                "seed": sd,
+                "accuracy": float(accuracy_score(y_te, p)),
+                "macro_f1": float(f1_score(y_te, p, average="macro",
+                                           zero_division=0)),
+                "minority_recall": float(np.mean([
+                    np.mean(p[y_te == k] == k) for k in range(len(CLASSES))
+                    if (y_te == k).sum() > 0 and counts_tr[k] < 0.2 * counts_tr.max()
+                ])),
+                "macro_f1_at_6": float(f1_score(y_te, p6, average="macro",
+                                                zero_division=0)),
+                "accuracy_at_6": float(accuracy_score(y_te, p6)),
+                "val_macro_f1_at_6": float(h.val_f1[5]),
+                "val_macro_f1_final": float(h.val_f1[-1]),
+                "val_f1": [float(v) for v in h.val_f1],
+            })
+
+        keys = [k for k in runs[0] if k not in ("seed", "val_f1")]
+        agg = {k: float(np.mean([r[k] for r in runs])) for k in keys}
+        agg["std"] = {k: float(np.std([r[k] for r in runs], ddof=1))
+                      if len(runs) > 1 else 0.0 for k in keys}
+        agg["seeds"] = [r["seed"] for r in runs]
+        agg["per_seed"] = [{k: r[k] for k in keys} for r in runs]
+        variants[name] = agg
+
+        curves = np.array([r["val_f1"] for r in runs], float)
+        mean_curves[name] = [float(v) for v in curves.mean(axis=0)]
+        std_curves[name] = [float(v) for v in curves.std(axis=0, ddof=1)] \
+            if len(runs) > 1 else [0.0] * curves.shape[1]
+
+    return {"imbalance": variants, "imbalance_epochs": IMB_EPOCHS,
+            "imbalance_seeds": list(IMB_SEEDS),
+            "imbalance_val_curves": mean_curves,
+            "imbalance_val_curves_std": std_curves}
+
+
 def plot_imbalance(res: dict) -> None:
     """Test scores per strategy, plus the validation curves that date them."""
     variants = res["imbalance"]
-    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.6))
+    n_seeds = len(res.get("imbalance_seeds", [0]))
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.9))
     xpos = np.arange(len(variants))
     w = 0.27
-    axes[0].bar(xpos - w, [v["accuracy"] for v in variants.values()], w,
-                label="accuracy", color=C1)
-    axes[0].bar(xpos, [v["macro_f1"] for v in variants.values()], w,
-                label="macro F1", color=C2)
-    axes[0].bar(xpos + w, [v["minority_recall"] for v in variants.values()], w,
-                label="minority recall", color=C3)
+    for j, (key, label, colour) in enumerate([("accuracy", "accuracy", C1),
+                                              ("macro_f1", "macro F1", C2),
+                                              ("minority_recall",
+                                               "minority recall", C3)]):
+        axes[0].bar(xpos + (j - 1) * w, [v[key] for v in variants.values()], w,
+                    label=label, color=colour,
+                    yerr=[v["std"][key] for v in variants.values()],
+                    capsize=2.5, error_kw={"lw": 0.8})
     axes[0].set_xticks(xpos)
-    axes[0].set_xticklabels(list(variants), fontsize=7.5, rotation=12)
-    axes[0].set_ylim(0, 1.05)
+    axes[0].set_xticklabels(list(variants), fontsize=7.5, rotation=14, ha="right")
+    # headroom for the legend: the bars reach 0.98 and the error bars 1.0
+    axes[0].set_ylim(0, 1.18)
     axes[0].set_ylabel("score")
-    axes[0].set_title(f"(a)  Test scores after {res['imbalance_epochs']} epochs")
-    axes[0].legend(fontsize=7.5, ncol=3)
+    axes[0].set_title(f"(a)  Test scores after {res['imbalance_epochs']} epochs"
+                      f"  (mean of {n_seeds} seeds, bars = 1 sd)")
+    axes[0].legend(fontsize=7.5, ncol=3, loc="upper center")
     curves = res.get("imbalance_val_curves", {})
+    bands = res.get("imbalance_val_curves_std", {})
     for i, (name, curve) in enumerate(curves.items()):
-        axes[1].plot(np.arange(1, len(curve) + 1), curve, "-o", ms=3,
-                     color=[C1, C2, C3, "#8a8f96"][i % 4], label=name)
+        col = [C1, C2, C3, "#8a8f96"][i % 4]
+        e = np.arange(1, len(curve) + 1)
+        axes[1].plot(e, curve, "-o", ms=3, color=col, label=name)
+        if name in bands:
+            sd = np.asarray(bands[name], float)
+            axes[1].fill_between(e, np.asarray(curve) - sd, np.asarray(curve) + sd,
+                                 color=col, alpha=0.18, lw=0)
     if curves:
         axes[1].axvline(6, color="k", ls=":", lw=1.0)
         axes[1].annotate("epoch 6\n(the old budget)", xy=(6, 0.5),
                          xytext=(6.2, 0.42), fontsize=7, color="0.3")
     axes[1].set_xlabel("epoch")
     axes[1].set_ylabel("validation macro F1")
-    axes[1].set_title("(b)  Was 6 epochs enough?")
-    axes[1].legend(fontsize=7, loc="upper left")
+    axes[1].set_title(f"(b)  Was 6 epochs enough?  (mean ± 1 sd, n={n_seeds})")
+    axes[1].legend(fontsize=7, loc="lower right")
     save(fig, "fig11_imbalance_convergence.png")
 
 
@@ -439,72 +557,10 @@ def main() -> None:
     plot_augmentation(results["augmentation"])
 
     # ---------------- imbalance strategies --------------------------------
-    # Train on a fixed 5000-sample subset so the four variants are comparable
-    # and the whole sweep fits in a few minutes on CPU.
-    sub = np.random.default_rng(1).choice(idx_tr, size=min(5000, len(idx_tr)),
-                                          replace=False)
-    sub_y = y[sub]
-    counts_tr = np.bincount(sub_y, minlength=len(CLASSES)).astype(float)
-    weights = np.where(counts_tr > 0, counts_tr.sum() / (len(CLASSES) * np.maximum(counts_tr, 1)), 0.0)
-
-    # oversampling: replicate minority samples up to a common target.  The
-    # target is capped because the majority class here is ~96 % of the data, so
-    # a naive "match the majority" resample would inflate the training set to
-    # 9x the subset and turn a 6-epoch comparison into an hour of CPU time.
-    # Classes above the cap are randomly subsampled instead, which makes this a
-    # combined over/under-sampling strategy - standard practice, and the report
-    # labels it as such.
-    RESAMPLE_CAP = 1500
-    rng = np.random.default_rng(2)
-    target = int(min(counts_tr.max(), RESAMPLE_CAP))
-    parts = []
-    for k in range(len(CLASSES)):
-        members = sub[sub_y == k]
-        if len(members) == 0:
-            continue
-        parts.append(rng.choice(members, size=target, replace=len(members) < target))
-    over = np.concatenate(parts)
-
-    variants = {}
-    val_curves = {}
-    for name, kwargs, train_idx in [
-        ("plain_ce", {}, sub),
-        ("class_weight", {"class_weight": weights}, sub),
-        ("balanced_resample", {}, over),
-        ("focal_loss", {"focal": True}, sub),
-    ]:
-        print(f"  imbalance variant: {name}", flush=True)
-        snap: dict = {}
-
-        def _snap(epoch, model, store=snap):
-            # Snapshot test predictions at the old 6-epoch budget so the two
-            # budgets can be compared on the *test* set, not only on validation.
-            if epoch == 5:
-                store["pred6"] = wmodels.predict_cnn(model, maps[idx_te])
-
-        m, h = wmodels.train_cnn(maps[train_idx], y[train_idx], maps[idx_va], y_va,
-                                 epochs=IMB_EPOCHS, batch_size=64, seed=0,
-                                 on_epoch=_snap, **kwargs)
-        p = wmodels.predict_cnn(m, maps[idx_te])
-        p6 = snap["pred6"]
-        variants[name] = {
-            "accuracy": float(accuracy_score(y_te, p)),
-            "macro_f1": float(f1_score(y_te, p, average="macro", zero_division=0)),
-            "minority_recall": float(np.mean([
-                np.mean(p[y_te == k] == k) for k in range(len(CLASSES))
-                if (y_te == k).sum() > 0 and counts_tr[k] < 0.2 * counts_tr.max()
-            ])),
-            "macro_f1_at_6": float(f1_score(y_te, p6, average="macro",
-                                            zero_division=0)),
-            "accuracy_at_6": float(accuracy_score(y_te, p6)),
-            "val_macro_f1_at_6": float(h.val_f1[5]),
-            "val_macro_f1_final": float(h.val_f1[-1]),
-        }
-        val_curves[name] = list(h.val_f1)
-    results["imbalance"] = variants
-    results["imbalance_epochs"] = IMB_EPOCHS
-    results["imbalance_val_curves"] = {k: [float(v) for v in c]
-                                       for k, c in val_curves.items()}
+    # Each of the four treatments is trained under every seed in IMB_SEEDS, so
+    # the residual spread can be compared against the seed spread instead of
+    # being called "noise" without a measurement.
+    results.update(run_imbalance(maps, y, idx_tr, idx_va, idx_te, y_va, y_te))
     plot_imbalance(results)
 
     # ---------------- per-class comparison --------------------------------
@@ -546,9 +602,11 @@ def print_summary(res: dict) -> None:
     delta = (aug["augmented"]["macro_f1"] - aug["baseline"]["macro_f1"]) * 100
     print(f"augmentation: baseline F1={aug['baseline']['macro_f1']:.4f} -> "
           f"augmented F1={aug['augmented']['macro_f1']:.4f} ({delta:+.2f} pts)")
-    print(f"imbalance strategies ({res['imbalance_epochs']} epochs):")
+    print(f"imbalance strategies ({res['imbalance_epochs']} epochs, "
+          f"{len(res.get('imbalance_seeds', [0]))} seeds):")
     for name, v in res["imbalance"].items():
-        print(f"  {name:14s} acc={v['accuracy']:.4f} F1={v['macro_f1']:.4f} "
+        print(f"  {name:14s} acc={v['accuracy']:.4f}±{v['std']['accuracy']:.4f} "
+              f"F1={v['macro_f1']:.4f}±{v['std']['macro_f1']:.4f} "
               f"minorityRecall={v['minority_recall']:.3f}  "
               f"valF1@6={v['val_macro_f1_at_6']:.4f} -> final={v['val_macro_f1_final']:.4f}")
     rv = res["random_vs_none"]
@@ -669,50 +727,147 @@ def write_report(res: dict, counts: pd.Series) -> None:
         "WM-811K baselines operate in and this one does not.\n")
 
     add("## 6. Class imbalance\n")
+    n_seed = len(res.get("imbalance_seeds", [0]))
     add(f"The same CNN architecture, trained for {res['imbalance_epochs']} "
-        "epochs on a 5,000-wafer subset with four different imbalance "
-        "treatments. Test macro F1 is reported at the old 6-epoch budget as well "
-        "as at the end, because the interesting part is the *change*:\n")
+        f"epochs on a 5,000-wafer subset with four different imbalance "
+        f"treatments, each under {n_seed} seeds. Test macro F1 is reported at "
+        "the old 6-epoch budget as well as at the end, because the interesting "
+        "part is the *change*:\n")
     add("| strategy | test macro F1 @6 | test macro F1 final | accuracy final | minority recall final |")
     add("|---|---|---|---|---|")
     for name, v in res["imbalance"].items():
-        add(f"| {name.replace('_', ' ')} | {v['macro_f1_at_6']:.4f} | "
-            f"{v['macro_f1']:.4f} | {v['accuracy']:.4f} | "
-            f"{v['minority_recall']:.3f} |")
+        add(f"| {name.replace('_', ' ')} | "
+            f"{v['macro_f1_at_6']:.4f} ± {v['std']['macro_f1_at_6']:.4f} | "
+            f"{v['macro_f1']:.4f} ± {v['std']['macro_f1']:.4f} | "
+            f"{v['accuracy']:.4f} ± {v['std']['accuracy']:.4f} | "
+            f"{v['minority_recall']:.3f} ± {v['std']['minority_recall']:.3f} |")
     add("")
-    gains = {n: v["macro_f1"] - v["macro_f1_at_6"] for n, v in res["imbalance"].items()}
-    best6 = max(res["imbalance"], key=lambda n: res["imbalance"][n]["macro_f1_at_6"])
-    bestF = max(res["imbalance"], key=lambda n: res["imbalance"][n]["macro_f1"])
-    add("**This reverses the previous conclusion, and that is the point.** An "
-        "earlier version of this study compared the four strategies at 6 epochs "
-        "under a fixed compute budget and concluded that re-weighting and focal "
-        "loss \"trade a little overall accuracy for a large gain in "
-        "minority-class recall\". Running the same four to "
-        f"{res['imbalance_epochs']} epochs shows that conclusion was an artefact "
-        "of the budget:\n")
-    add(f"* Plain cross-entropy gains the most of any strategy: "
-        f"{gains['plain_ce'] * 100:+.1f} points of macro F1 between epoch 6 and "
-        f"the end ({res['imbalance']['plain_ce']['macro_f1_at_6']:.4f} -> "
-        f"{res['imbalance']['plain_ce']['macro_f1']:.4f}). It was not failing, "
-        "it was simply still in the majority-class basin at epoch 6 - the "
-        "shortcut is easy to learn and expensive to unlearn.")
-    add(f"* Best strategy at epoch 6: **{best6}**. Best at the end: "
-        f"**{bestF}**. "
-        + ("The ranking is stable, but the *margin* is not."
-           if best6 == bestF else
-           "The ranking itself changes, so the 6-epoch comparison was not just "
-           "pessimistic - it was wrong."))
-    add(f"* The spread between best and worst narrows from "
-        f"{max(v['macro_f1_at_6'] for v in res['imbalance'].values()) - min(v['macro_f1_at_6'] for v in res['imbalance'].values()):.3f} "
-        f"to "
-        f"{max(v['macro_f1'] for v in res['imbalance'].values()) - min(v['macro_f1'] for v in res['imbalance'].values()):.3f} "
-        "macro F1. Given that every configuration here is a single seed, that "
-        "residual spread is within the noise floor of the comparison.\n")
-    add("The practical reading: on this data set the imbalance treatment matters "
-        "far less than *training long enough*. That is a less exciting headline "
-        "than \"resampling beats focal loss\", but it is the one the experiment "
-        "supports. The validation curves below show where each strategy "
-        "plateaus, with the old 6-epoch budget marked.\n")
+
+    # ---- does the ranking survive the seed spread? ------------------------
+    names = list(res["imbalance"])
+    sd6 = {n: res["imbalance"][n]["std"]["macro_f1_at_6"] for n in names}
+    sdf = {n: res["imbalance"][n]["std"]["macro_f1"] for n in names}
+    m6 = {n: res["imbalance"][n]["macro_f1_at_6"] for n in names}
+    mf = {n: res["imbalance"][n]["macro_f1"] for n in names}
+    pooled6 = float(np.sqrt(np.mean([sd6[n] ** 2 for n in names])))
+    pooledf = float(np.sqrt(np.mean([sdf[n] ** 2 for n in names])))
+    spread6 = max(m6.values()) - min(m6.values())
+    spreadf = max(mf.values()) - min(mf.values())
+
+    order = sorted(names, key=lambda n: -mf[n])
+    (n1, n2) = order[0], order[1]
+    gap = mf[n1] - mf[n2]
+
+    gains = {n: np.array([s_["macro_f1"] - s_["macro_f1_at_6"]
+                          for s_ in res["imbalance"][n]["per_seed"]])
+             for n in names}
+    biggest = [names[int(np.argmax([gains[n][i] for n in names]))]
+               for i in range(n_seed)]
+    n_plain = biggest.count("plain_ce")
+
+    # how far the best single-seed epoch-6 value sat above its own mean: this is
+    # the number that explains why the old single-seed comparison over-read the
+    # collapse in the margin
+    br = res["imbalance"].get("balanced_resample")
+    z_out = None
+    if br is not None and sd6.get("balanced_resample", 0.0) > 0:
+        z_out = (max(s_["macro_f1_at_6"] for s_ in br["per_seed"])
+                 - m6["balanced_resample"]) / sd6["balanced_resample"]
+
+    add("**What the extra seeds buy is a noise floor, and it is not a footnote.** "
+        "The pooled within-strategy standard deviation of macro F1 is "
+        f"**{pooled6:.4f} at epoch 6** and **{pooledf:.4f} at the end** — a "
+        f"{pooled6 / pooledf:.1f}× collapse in dispersion. At epoch 6 the whole "
+        f"between-strategy spread ({spread6:.3f}) is barely wider than one "
+        f"strategy's own seed spread ({max(sd6.values()):.3f}), so a single seed "
+        "at that budget cannot rank four strategies at all. By the end the "
+        "dispersion is small enough that differences of a few thousandths are at "
+        "least measurable. That, not the mean, is the real argument for training "
+        "longer.\n")
+    add(f"* Best at epoch 6: `{max(names, key=lambda n: m6[n])}`. Best at the "
+        f"end: `{n1}`. The top two at the end are `{n1}` ({mf[n1]:.4f}) and "
+        f"`{n2}` ({mf[n2]:.4f}), a gap of **{gap:.4f}**. "
+        + (f"That is {gap / pooledf:.1f}× the pooled seed sd, so the ordering at "
+           "the top is wider than the run-to-run scatter — a separation "
+           "argument, not a significance test."
+           if gap > pooledf else
+           f"That is inside the pooled seed sd ({gap / pooledf:.1f}×), so this "
+           "experiment **does not resolve** which of the two is better. The top "
+           f"three sit within {mf[n1] - mf[order[2]]:.4f} of each other, about "
+           f"{(mf[n1] - mf[order[2]]) / pooledf:.1f}× the pooled seed sd; with "
+           f"{n_seed} seeds and no confidence interval the honest statement is "
+           "that they are tied."))
+    add(f"* Best-to-worst narrows only from {spread6:.3f} to {spreadf:.3f}. The "
+        "seeds do **not** show the margin collapsing; they show it was never as "
+        "wide as one seed suggested.")
+    add(f"* The largest gain between epoch 6 and the end belongs to "
+        f"`{max(gains, key=lambda n: gains[n].mean())}` "
+        f"({max(gains[n].mean() for n in names) * 100:+.1f} points on average). "
+        + (f"`plain_ce` is the biggest gainer in {n_plain} of {n_seed} seeds."
+           if n_plain == n_seed else
+           f"`plain_ce` is the biggest gainer in {n_plain} of {n_seed} seeds — "
+           "a majority, so the effect is real, but it is not unanimous and the "
+           "old single-seed phrasing overstated it."
+           if n_plain >= 2 else
+           f"`plain_ce` is the biggest gainer in only {n_plain} of {n_seed} "
+           "seeds, which does not support the basin explanation."))
+    add("")
+
+    # the accuracy / recall trade, which is the part that does survive
+    if "plain_ce" in names and "class_weight" in names:
+        pc, cw = res["imbalance"]["plain_ce"], res["imbalance"]["class_weight"]
+        d_acc = cw["accuracy"] - pc["accuracy"]
+        d_rec = cw["minority_recall"] - pc["minority_recall"]
+        sd_acc = float(np.sqrt((pc["std"]["accuracy"] ** 2
+                                + cw["std"]["accuracy"] ** 2) / 2))
+        sd_rec = float(np.sqrt((pc["std"]["minority_recall"] ** 2
+                                + cw["std"]["minority_recall"] ** 2) / 2))
+        add("**The claim that survives the extra seeds is the trade, not the "
+            "ranking.** Comparing the two extremes, `class_weight` gives up "
+            f"{-d_acc * 100:.1f} points of accuracy ({pc['accuracy']:.4f} → "
+            f"{cw['accuracy']:.4f}, {-d_acc / max(sd_acc, 1e-9):.0f}× the seed "
+            f"sd) to buy {d_rec * 100:.1f} points of minority recall "
+            f"({pc['minority_recall']:.3f} → {cw['minority_recall']:.3f}, "
+            f"{d_rec / max(sd_rec, 1e-9):.0f}× the seed sd). Both differences are "
+            "far outside the seed scatter, so this is a property of the "
+            "treatments rather than of an initialisation. It is also the only "
+            "claim in this section that is: everything else is inside the noise "
+            "floor.\n")
+
+    add("**The conclusion the seeds overturn, and why it mattered.** An earlier "
+        "version of this study compared the four strategies at 6 epochs under a "
+        "fixed compute budget and concluded that re-weighting and focal loss "
+        "\"trade a little overall accuracy for a large gain in minority-class "
+        "recall\". The same version also reported that balanced resampling's lead "
+        "collapsed from 7.6 points at epoch 6 to 0.8 at the end, and read that as "
+        "the budget artefact. Both statements were made on one seed per arm, and "
+        "the second one does not survive replication: with three seeds the lead "
+        f"narrows only from {spread6:.3f} to {spreadf:.3f}, and the identity of "
+        f"the best strategy changes (`{max(names, key=lambda n: m6[n])}` → "
+        f"`{n1}`). "
+        + (f"The dramatic collapse came from one epoch-6 value sitting "
+           f"{z_out:.1f} sd above its own arm's mean. "
+           if z_out is not None else "")
+        + "The direction of the original finding was right — a 6-epoch ranking "
+        "is not worth quoting — but its magnitude was an artefact of the seed, "
+        "and the numbers above are the ones that should be quoted.\n")
+
+    add(f"The honest caveat is what these {n_seed} seeds do *not* cover. The "
+        "5,000-wafer subset and the resample draw are held fixed, so only the "
+        "initialisation and batch order vary; the resampled arm therefore has "
+        "one fewer variance source than it really has, and its interval is a "
+        "lower bound. Three seeds give a sample standard deviation, not a "
+        "confidence interval, and no p-value is quoted anywhere in this section "
+        "for that reason.\n")
+
+    add("The practical reading: at 10 epochs the four treatments land inside a "
+        f"{spreadf:.3f} band of macro F1, which is narrower than the accuracy "
+        "each of them costs or buys. So the choice should be made on *which "
+        "error* you can afford — the recall-oriented arms really do convert "
+        "accuracy into minority recall — and not on macro F1, where the ranking "
+        "is not resolvable at this sample size. The validation curves below show "
+        "where each strategy plateaus, with the old 6-epoch budget marked.\n")
+
 
     add("## 7. `Random` vs `none`: a model problem or a data problem?\n")
     rv = res["random_vs_none"]
@@ -840,12 +995,13 @@ def write_report(res: dict, counts: pd.Series) -> None:
     add("* The CNN uses a 3-channel one-hot encoding of the map codes. Feeding "
         "the raw 0/1/2 integers as one channel would impose a false ordinal "
         "relationship between 'outside the wafer', 'pass die' and 'fail die'.")
-    add("* Every training run here uses a single seed. The augmentation delta "
-        "and the imbalance ranking are therefore each one sample from a "
-        "distribution of possible outcomes; differences under about one point "
-        "of macro F1 should be read as noise. Running three seeds per "
-        "configuration would cost three times the CPU time and is the obvious "
-        "next step.")
+    add(f"* The imbalance sweep uses {len(res.get('imbalance_seeds', [0]))} seeds "
+        "per strategy, so its ranking claims are backed by a measured seed "
+        "spread (section 6). The **augmentation** comparison is still a single "
+        "seed per arm, so its -0.30 point delta is one sample from a "
+        "distribution of possible outcomes and should be read as 'no measurable "
+        "effect' rather than as a measured null. Replicating it is the obvious "
+        "next step, and cheap: two extra runs.")
     add("* `Random` and `none` are separable in principle only up to the "
         "overlap measured in section 7. No architecture change removes that "
         "ceiling, because the information is not in the image.")
@@ -858,7 +1014,8 @@ def report_only() -> None:
     """Rewrite ``reports/report.md`` from the committed ``results.json``.
 
     Every number in the report comes from ``results.json``, so the prose can be
-    revised, checked and proof-read without paying for nine CNN training runs.
+    revised, checked and proof-read without paying for seventeen CNN training
+    runs (2 augmentation + 4 strategies x 3 seeds).
     Figures are *not* regenerated here - they need the training histories, which
     are not persisted. ``python src/run_all.py`` rebuilds both.
     """

@@ -13,8 +13,8 @@
 </p>
 
 Nine-class wafer-map failure-pattern recognition: handcrafted descriptors against a
-compact CNN, plus a controlled comparison of four class-imbalance strategies on a
-distribution where one class is 79 % of the data.
+compact CNN, plus a controlled comparison of four class-imbalance strategies — three
+seeds each — on a distribution where one class is 79 % of the data.
 
 ---
 
@@ -40,8 +40,8 @@ number when `none` is 97.9 % of the labelled WM-811K wafers: a model that predic
 
 This repository reports **macro F1 and per-class recall alongside accuracy**, and
 then runs the experiment that matters: the same CNN, same data, same epochs, under
-four different imbalance treatments. The gap between plain cross-entropy and
-balanced resampling is the actual finding.
+four different imbalance treatments, each repeated over three seeds so the spread
+between treatments can be compared against the spread between initialisations.
 
 A second, subtler point: the data here is a **surrogate**, and getting it to be
 usefully hard took deliberate work. A deterministic geometric generator produces
@@ -61,8 +61,9 @@ real archive.
 - **Three classical baselines**: majority class, random forest, RBF-SVM.
 - **A compact 3-channel CNN**: 40×40 input, ~120 k parameters, trains in minutes
   on a laptop CPU.
-- **Four imbalance strategies** under identical conditions: plain cross-entropy,
-  class weighting, balanced resampling, focal loss.
+- **Four imbalance strategies** under identical conditions — plain cross-entropy,
+  class weighting, balanced resampling, focal loss — each trained under three seeds,
+  because the single-seed version could not tell a ranking from a re-initialisation.
 - **Nine figures** including confusion matrices and per-class F1 comparisons.
 
 ## Install
@@ -82,17 +83,25 @@ pip install -r requirements.txt
 python src/run_all.py
 ```
 
-Expected output (about 7 minutes on a laptop CPU, dominated by the nine CNN training
-runs):
+Expected output (about 12 minutes on a laptop CPU, dominated by the seventeen CNN
+training runs):
 
 ```
 dataset: 13939 wafers  [synthetic surrogate (cached)]
 training CNN (baseline) ...
 training CNN (augmented) ...
-  imbalance variant: plain_ce
-  imbalance variant: class_weight
-  imbalance variant: balanced_resample
-  imbalance variant: focal_loss
+  imbalance variant: plain_ce (seed 0)
+  imbalance variant: plain_ce (seed 1)
+  imbalance variant: plain_ce (seed 2)
+  imbalance variant: class_weight (seed 0)
+  imbalance variant: class_weight (seed 1)
+  imbalance variant: class_weight (seed 2)
+  imbalance variant: balanced_resample (seed 0)
+  imbalance variant: balanced_resample (seed 1)
+  imbalance variant: balanced_resample (seed 2)
+  imbalance variant: focal_loss (seed 0)
+  imbalance variant: focal_loss (seed 1)
+  imbalance variant: focal_loss (seed 2)
 
 === S2 summary ===
 majority       acc=0.8278  macroF1=0.1006
@@ -100,11 +109,11 @@ random_forest  acc=0.9684  macroF1=0.9468
 svm_rbf        acc=0.9345  macroF1=0.9251
 cnn            acc=0.9823  macroF1=0.9350
 augmentation: baseline F1=0.9350 -> augmented F1=0.9319 (-0.30 pts)
-imbalance strategies (10 epochs):
-  plain_ce       acc=0.9794 F1=0.9189 minorityRecall=0.886  valF1@6=0.8708 -> final=0.9136
-  class_weight   acc=0.9340 F1=0.8818 minorityRecall=0.936  valF1@6=0.8706 -> final=0.8857
-  balanced_resample acc=0.9680 F1=0.9274 minorityRecall=0.953  valF1@6=0.9087 -> final=0.9153
-  focal_loss     acc=0.9809 F1=0.9246 minorityRecall=0.897  valF1@6=0.8610 -> final=0.9076
+imbalance strategies (10 epochs, 3 seeds):
+  plain_ce       acc=0.9786±0.0014 F1=0.9172±0.0032 minorityRecall=0.890  valF1@6=0.8692 -> final=0.9040
+  class_weight   acc=0.9351±0.0010 F1=0.8889±0.0062 minorityRecall=0.944  valF1@6=0.8694 -> final=0.8843
+  balanced_resample acc=0.9603±0.0069 F1=0.9207±0.0071 minorityRecall=0.955  valF1@6=0.9017 -> final=0.9076
+  focal_loss     acc=0.9802±0.0007 F1=0.9227±0.0017 minorityRecall=0.896  valF1@6=0.8735 -> final=0.9067
 Random vs none:
   cnn            Random->none 16/45   none->Random 7/1731
   random_forest  Random->none 5/45   none->Random 60/1731
@@ -113,7 +122,7 @@ Random vs none:
 
 `python src/run_all.py --report-only` rewrites `reports/report.md` and figures 10-12
 from the committed `reports/results.json` in about a second, so the prose can be
-revised without paying for nine CNN training runs.
+revised without paying for seventeen CNN training runs.
 
 ## Results
 
@@ -168,36 +177,52 @@ now measures it and shows the ambiguity sits at chance level, not merely low.
 
 ### Class-imbalance strategies
 
-Same architecture, same 5 000-wafer subset, four treatments, **10 epochs each**. Test
-macro F1 is reported at the old 6-epoch budget as well as at the end, because the
-change between the two is the actual finding:
+Same architecture, same 5 000-wafer subset, four treatments, **10 epochs each, three
+seeds each**. Test macro F1 is reported at the old 6-epoch budget as well as at the
+end, and every number is a mean ± 1 sample sd over the seeds:
 
 | strategy | macro F1 @6 | macro F1 final | accuracy final | minority recall final |
 |---|---|---|---|---|
-| plain cross-entropy | 0.8577 | 0.9189 | **0.9794** | 0.886 |
-| class weighting | 0.8694 | 0.8818 | 0.9340 | 0.936 |
-| balanced resampling | **0.9340** | **0.9274** | 0.9680 | **0.953** |
-| focal loss (γ = 2) | 0.8840 | 0.9246 | 0.9809 | 0.897 |
+| plain cross-entropy | 0.8700 ± 0.0161 | 0.9172 ± 0.0032 | **0.9786** ± 0.0014 | 0.890 ± 0.003 |
+| class weighting | 0.8665 ± 0.0084 | 0.8889 ± 0.0062 | 0.9351 ± 0.0010 | 0.944 ± 0.006 |
+| balanced resampling | **0.9112** ± 0.0206 | 0.9207 ± 0.0071 | 0.9603 ± 0.0069 | **0.955** ± 0.003 |
+| focal loss (γ = 2) | 0.8883 ± 0.0250 | **0.9227** ± 0.0017 | 0.9802 ± 0.0007 | 0.896 ± 0.002 |
 
-An earlier version of this repo compared the four at **6 epochs** and concluded that
-re-weighting and focal loss "trade a little accuracy for a large gain in minority
-recall". Running the same four to 10 epochs shows that conclusion was an artefact of
-the compute budget:
+**What the extra seeds buy is a noise floor, and it changes the story.** The pooled
+within-strategy sd of macro F1 is **0.0186 at epoch 6** and **0.0051 at the end** — a
+3.7× collapse in dispersion. At epoch 6 the whole between-strategy spread (0.045) is
+barely wider than one strategy's own seed spread (0.025), so a single seed at that
+budget cannot rank four strategies at all. That, not the mean, is the real argument
+for training longer.
 
-- **Plain cross-entropy gains the most of any strategy**: +6.1 points of macro F1
-  between epoch 6 and the end (0.8577 → 0.9189). It was not failing — it was still
-  sitting in the majority-class basin, because "always say `none`" is an easy shortcut
-  to learn and an expensive one to unlearn.
-- **The margin collapses.** Balanced resampling leads by 7.6 points at epoch 6 and by
-  0.8 points at the end. Best and worst move from 0.076 apart to 0.046 apart, and the
-  ranking of the middle two strategies flips.
-- Balanced resampling actually *loses* macro F1 between the two budgets (0.9340 →
-  0.9274): past epoch 6 it starts fitting the replicated minority samples.
+- **The old headline does not survive.** The previous version of this section quoted
+  balanced resampling's lead collapsing from 7.6 points at epoch 6 to 0.8 at the end.
+  With three seeds the lead narrows only from 0.045 to 0.034, and the identity of the
+  best strategy changes (`balanced_resample` → `focal_loss`). The dramatic collapse was
+  one epoch-6 value sitting 1.1 sd above its own arm's mean. The direction of the old
+  finding was right — a 6-epoch ranking is not worth quoting — but its magnitude was a
+  single-seed artefact.
+- **The top of the table is still not resolved.** `focal_loss` (0.9227) and
+  `balanced_resample` (0.9207) differ by 0.0021, which is 0.4× the pooled seed sd. The
+  top three sit within 0.0055 of each other, about 1.1× that sd. With three seeds and
+  no confidence interval, they are tied.
+- **The trade is the claim that survives.** `class_weight` gives up 4.4 points of
+  accuracy (0.9786 → 0.9351, 36× the seed sd) to buy 5.4 points of minority recall
+  (0.890 → 0.944, 11× the sd). Both differences are far outside the scatter, so this is
+  a property of the treatments rather than of an initialisation — and it is the only
+  claim in this section that is.
+- **Plain cross-entropy still gains the most between the two budgets**: +4.7 points on
+  average, and it is the biggest gainer in 2 of 3 seeds. It was not failing — it was
+  still in the majority-class basin at epoch 6, because "always say `none`" is an easy
+  shortcut to learn and an expensive one to unlearn.
 
-The honest headline is less exciting than the old one but it is the one the experiment
-supports: **on this data set, training long enough matters far more than which
-imbalance treatment you pick.** Every configuration here is a single seed, so the
-residual 0.046 spread should be read as noise, not as a ranking.
+The practical reading: at 10 epochs the four treatments land inside a 0.034 band of
+macro F1, which is narrower than the accuracy each of them costs or buys. Choose on
+*which error* you can afford — the recall-oriented arms really do convert accuracy into
+minority recall — not on macro F1, where the ranking is not resolvable at this sample
+size. The caveat: the subset and the resample draw are held fixed across seeds, so only
+initialisation and batch order vary; the resampled arm has one fewer variance source
+than it really has, and its interval is a lower bound.
 
 ### Data augmentation
 
@@ -298,7 +323,7 @@ fact that the classes are defined by spatial pattern, not by yield.
 | ![Random forest confusion matrix](./figures/fig04_confusion_rf.png) | ![CNN confusion matrix](./figures/fig06_confusion_cnn.png) |
 | Random forest confusion matrix | CNN confusion matrix |
 | ![D4 augmentation](./figures/fig10_augmentation.png) | ![Imbalance convergence](./figures/fig11_imbalance_convergence.png) |
-| D4 augmentation: validation curves and per-class test F1 | Imbalance strategies and where each one plateaus |
+| D4 augmentation: validation curves and per-class test F1 | Imbalance strategies, mean ± 1 sd over three seeds, and where each one plateaus |
 | ![Random vs none](./figures/fig12_random_vs_none.png) | ![Per-class F1](./figures/fig09_per_class_f1.png) |
 | **`Random` vs `none`**: the ratio distributions overlap, and separability collapses to chance inside the overlap | Per-class F1: handcrafted features vs CNN |
 
@@ -329,10 +354,13 @@ reports/             report.md and results.json
 - **Augmentation is measured, and it does not help.** D4 rotation/flip is applied and
   benchmarked, and the network is too small for it to matter. Published WM-811K
   baselines use mixup and much larger backbones; this one is deliberately small so the
-  whole study runs in about seven minutes on a CPU.
-- **The imbalance sweep is one seed per strategy.** It is long enough now (10 epochs,
-  up from 6) that the four curves plateau, but the residual 0.046 macro-F1 spread is
-  still a single sample. Three seeds per configuration is the obvious next step.
+  whole study runs in about twelve minutes on a CPU.
+- **Three seeds is a standard deviation, not a confidence interval.** The imbalance
+  sweep now repeats every treatment over three initialisations, which is enough to
+  show that the top of the table is tied and that the accuracy/recall trade is real.
+  It is not enough for a significance test, so no p-value is quoted anywhere. The
+  subset and the resample draw are also held fixed across seeds, so the resampled arm
+  carries one fewer variance source than it really has.
 - **`Random` vs `none` is not a modelling problem, and no model fixes it.** Section
   "`Random` vs `none`" measures the ceiling: inside the failure-ratio overlap the two
   classes are separable at chance level only, because the label depends on the cause of

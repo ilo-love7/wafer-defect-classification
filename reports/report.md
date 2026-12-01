@@ -65,7 +65,7 @@ Two runs, identical except for the augmentation flag:
 | run | accuracy | macro F1 | seconds |
 |---|---|---|---|
 | baseline | 0.9823 | 0.9350 | 67 |
-| augmented | 0.9818 | 0.9319 | 64 |
+| augmented | 0.9818 | 0.9319 | 67 |
 
 Macro F1 moves -0.30 points (0.9350 -> 0.9319), with 4 classes improving and 4 regressing. That is inside the run-to-run noise of a single seed, so this experiment does **not** show that augmentation helps here - it shows that it does not hurt, and the honest reading is that the model was not data-limited at 9.7 k training maps.
 
@@ -73,22 +73,28 @@ This is worth stating plainly because the limitation it replaces was written as 
 
 ## 6. Class imbalance
 
-The same CNN architecture, trained for 10 epochs on a 5,000-wafer subset with four different imbalance treatments. Test macro F1 is reported at the old 6-epoch budget as well as at the end, because the interesting part is the *change*:
+The same CNN architecture, trained for 10 epochs on a 5,000-wafer subset with four different imbalance treatments, each under 3 seeds. Test macro F1 is reported at the old 6-epoch budget as well as at the end, because the interesting part is the *change*:
 
 | strategy | test macro F1 @6 | test macro F1 final | accuracy final | minority recall final |
 |---|---|---|---|---|
-| plain ce | 0.8577 | 0.9189 | 0.9794 | 0.886 |
-| class weight | 0.8694 | 0.8818 | 0.9340 | 0.936 |
-| balanced resample | 0.9340 | 0.9274 | 0.9680 | 0.953 |
-| focal loss | 0.8840 | 0.9246 | 0.9809 | 0.897 |
+| plain ce | 0.8700 ± 0.0161 | 0.9172 ± 0.0032 | 0.9786 ± 0.0014 | 0.890 ± 0.003 |
+| class weight | 0.8665 ± 0.0084 | 0.8889 ± 0.0062 | 0.9351 ± 0.0010 | 0.944 ± 0.006 |
+| balanced resample | 0.9112 ± 0.0206 | 0.9207 ± 0.0071 | 0.9603 ± 0.0069 | 0.955 ± 0.003 |
+| focal loss | 0.8883 ± 0.0250 | 0.9227 ± 0.0017 | 0.9802 ± 0.0007 | 0.896 ± 0.002 |
 
-**This reverses the previous conclusion, and that is the point.** An earlier version of this study compared the four strategies at 6 epochs under a fixed compute budget and concluded that re-weighting and focal loss "trade a little overall accuracy for a large gain in minority-class recall". Running the same four to 10 epochs shows that conclusion was an artefact of the budget:
+**What the extra seeds buy is a noise floor, and it is not a footnote.** The pooled within-strategy standard deviation of macro F1 is **0.0186 at epoch 6** and **0.0051 at the end** — a 3.7× collapse in dispersion. At epoch 6 the whole between-strategy spread (0.045) is barely wider than one strategy's own seed spread (0.025), so a single seed at that budget cannot rank four strategies at all. By the end the dispersion is small enough that differences of a few thousandths are at least measurable. That, not the mean, is the real argument for training longer.
 
-* Plain cross-entropy gains the most of any strategy: +6.1 points of macro F1 between epoch 6 and the end (0.8577 -> 0.9189). It was not failing, it was simply still in the majority-class basin at epoch 6 - the shortcut is easy to learn and expensive to unlearn.
-* Best strategy at epoch 6: **balanced_resample**. Best at the end: **balanced_resample**. The ranking is stable, but the *margin* is not.
-* The spread between best and worst narrows from 0.076 to 0.046 macro F1. Given that every configuration here is a single seed, that residual spread is within the noise floor of the comparison.
+* Best at epoch 6: `balanced_resample`. Best at the end: `focal_loss`. The top two at the end are `focal_loss` (0.9227) and `balanced_resample` (0.9207), a gap of **0.0021**. That is inside the pooled seed sd (0.4×), so this experiment **does not resolve** which of the two is better. The top three sit within 0.0055 of each other, about 1.1× the pooled seed sd; with 3 seeds and no confidence interval the honest statement is that they are tied.
+* Best-to-worst narrows only from 0.045 to 0.034. The seeds do **not** show the margin collapsing; they show it was never as wide as one seed suggested.
+* The largest gain between epoch 6 and the end belongs to `plain_ce` (+4.7 points on average). `plain_ce` is the biggest gainer in 2 of 3 seeds — a majority, so the effect is real, but it is not unanimous and the old single-seed phrasing overstated it.
 
-The practical reading: on this data set the imbalance treatment matters far less than *training long enough*. That is a less exciting headline than "resampling beats focal loss", but it is the one the experiment supports. The validation curves below show where each strategy plateaus, with the old 6-epoch budget marked.
+**The claim that survives the extra seeds is the trade, not the ranking.** Comparing the two extremes, `class_weight` gives up 4.4 points of accuracy (0.9786 → 0.9351, 36× the seed sd) to buy 5.4 points of minority recall (0.890 → 0.944, 11× the seed sd). Both differences are far outside the seed scatter, so this is a property of the treatments rather than of an initialisation. It is also the only claim in this section that is: everything else is inside the noise floor.
+
+**The conclusion the seeds overturn, and why it mattered.** An earlier version of this study compared the four strategies at 6 epochs under a fixed compute budget and concluded that re-weighting and focal loss "trade a little overall accuracy for a large gain in minority-class recall". The same version also reported that balanced resampling's lead collapsed from 7.6 points at epoch 6 to 0.8 at the end, and read that as the budget artefact. Both statements were made on one seed per arm, and the second one does not survive replication: with three seeds the lead narrows only from 0.045 to 0.034, and the identity of the best strategy changes (`balanced_resample` → `focal_loss`). The dramatic collapse came from one epoch-6 value sitting 1.1 sd above its own arm's mean. The direction of the original finding was right — a 6-epoch ranking is not worth quoting — but its magnitude was an artefact of the seed, and the numbers above are the ones that should be quoted.
+
+The honest caveat is what these 3 seeds do *not* cover. The 5,000-wafer subset and the resample draw are held fixed, so only the initialisation and batch order vary; the resampled arm therefore has one fewer variance source than it really has, and its interval is a lower bound. Three seeds give a sample standard deviation, not a confidence interval, and no p-value is quoted anywhere in this section for that reason.
+
+The practical reading: at 10 epochs the four treatments land inside a 0.034 band of macro F1, which is narrower than the accuracy each of them costs or buys. So the choice should be made on *which error* you can afford — the recall-oriented arms really do convert accuracy into minority recall — and not on macro F1, where the ranking is not resolvable at this sample size. The validation curves below show where each strategy plateaus, with the old 6-epoch budget marked.
 
 ## 7. `Random` vs `none`: a model problem or a data problem?
 
@@ -166,6 +172,6 @@ The practical consequence is stronger than the old caveat, which only guessed th
 * The class balance is more balanced than the published one because of the 300-per-class floor. Accuracy on this data set is therefore not comparable to accuracy quoted on the full WM-811K, where 97.9 % of labelled wafers are `none`.
 * Published CNN baselines on real WM-811K report 90-96 % accuracy with heavy augmentation and much larger networks; this model is deliberately small so it trains in minutes on a laptop CPU.
 * The CNN uses a 3-channel one-hot encoding of the map codes. Feeding the raw 0/1/2 integers as one channel would impose a false ordinal relationship between 'outside the wafer', 'pass die' and 'fail die'.
-* Every training run here uses a single seed. The augmentation delta and the imbalance ranking are therefore each one sample from a distribution of possible outcomes; differences under about one point of macro F1 should be read as noise. Running three seeds per configuration would cost three times the CPU time and is the obvious next step.
+* The imbalance sweep uses 3 seeds per strategy, so its ranking claims are backed by a measured seed spread (section 6). The **augmentation** comparison is still a single seed per arm, so its -0.30 point delta is one sample from a distribution of possible outcomes and should be read as 'no measurable effect' rather than as a measured null. Replicating it is the obvious next step, and cheap: two extra runs.
 * `Random` and `none` are separable in principle only up to the overlap measured in section 7. No architecture change removes that ceiling, because the information is not in the image.
-* Total runtime: 345 s.
+* Total runtime: 729 s.
