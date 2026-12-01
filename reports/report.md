@@ -54,20 +54,78 @@ Two deliberate departures from a naive generator, both because a clean one makes
 | Scratch | 45 | 1.000 | 1.000 | 1.000 | 0.978 | 1.000 | 0.989 |
 | none | 1731 | 0.996 | 0.965 | 0.981 | 0.990 | 0.996 | 0.993 |
 
-## 5. Class imbalance
+## 5. Data augmentation
 
-The same CNN architecture, trained for 6 epochs on a 5,000-wafer subset with four different imbalance treatments:
+Wafer maps have no preferred orientation, so the eight elements of the dihedral group D4 - four rotations times an optional mirror - are **label-preserving for every class in the taxonomy**. `Edge-Loc` means "localised at the edge", not "at three o'clock", so rotating the map does not change its label. That makes D4 the one augmentation family that can be applied here without redefining the labels.
 
-| strategy | accuracy | macro F1 | minority-class recall |
+It is also the *only* safe family. A 5-pixel translation turns a `Center` map into a `Loc` map, and a 30-degree rotation destroys the axis-aligned `Edge-Ring` geometry - either would teach the network a false invariance and force it to unlearn the very feature that defines the class. Integer rotations and flips also need no interpolation, so the die codes stay exactly {0, 1, 2}.
+
+Two runs, identical except for the augmentation flag:
+
+| run | accuracy | macro F1 | seconds |
 |---|---|---|---|
-| plain ce | 0.9555 | 0.7771 | 0.744 |
-| class weight | 0.9321 | 0.8691 | 0.917 |
-| balanced resample | 0.9450 | 0.9094 | 0.958 |
-| focal loss | 0.9684 | 0.8641 | 0.822 |
+| baseline | 0.9823 | 0.9350 | 67 |
+| augmented | 0.9818 | 0.9319 | 64 |
 
-Re-weighting and focal loss trade a little overall accuracy for a large gain in minority-class recall - the expected behaviour on a distribution where `none` accounts for ~79 % of the data.
+Macro F1 moves -0.30 points (0.9350 -> 0.9319), with 4 classes improving and 4 regressing. That is inside the run-to-run noise of a single seed, so this experiment does **not** show that augmentation helps here - it shows that it does not hurt, and the honest reading is that the model was not data-limited at 9.7 k training maps.
 
-## 6. Most informative handcrafted features
+This is worth stating plainly because the limitation it replaces was written as though augmentation were an obvious win. On a 9.7 k training set with a 120 k-parameter network, the model is **capacity-limited, not data-limited**: it already saturates the training distribution, so more views of the same maps buy little. Augmentation pays off when the network is large enough to overfit, which is the regime the published WM-811K baselines operate in and this one does not.
+
+## 6. Class imbalance
+
+The same CNN architecture, trained for 10 epochs on a 5,000-wafer subset with four different imbalance treatments. Test macro F1 is reported at the old 6-epoch budget as well as at the end, because the interesting part is the *change*:
+
+| strategy | test macro F1 @6 | test macro F1 final | accuracy final | minority recall final |
+|---|---|---|---|---|
+| plain ce | 0.8577 | 0.9189 | 0.9794 | 0.886 |
+| class weight | 0.8694 | 0.8818 | 0.9340 | 0.936 |
+| balanced resample | 0.9340 | 0.9274 | 0.9680 | 0.953 |
+| focal loss | 0.8840 | 0.9246 | 0.9809 | 0.897 |
+
+**This reverses the previous conclusion, and that is the point.** An earlier version of this study compared the four strategies at 6 epochs under a fixed compute budget and concluded that re-weighting and focal loss "trade a little overall accuracy for a large gain in minority-class recall". Running the same four to 10 epochs shows that conclusion was an artefact of the budget:
+
+* Plain cross-entropy gains the most of any strategy: +6.1 points of macro F1 between epoch 6 and the end (0.8577 -> 0.9189). It was not failing, it was simply still in the majority-class basin at epoch 6 - the shortcut is easy to learn and expensive to unlearn.
+* Best strategy at epoch 6: **balanced_resample**. Best at the end: **balanced_resample**. The ranking is stable, but the *margin* is not.
+* The spread between best and worst narrows from 0.076 to 0.046 macro F1. Given that every configuration here is a single seed, that residual spread is within the noise floor of the comparison.
+
+The practical reading: on this data set the imbalance treatment matters far less than *training long enough*. That is a less exciting headline than "resampling beats focal loss", but it is the one the experiment supports. The validation curves below show where each strategy plateaus, with the old 6-epoch budget marked.
+
+## 7. `Random` vs `none`: a model problem or a data problem?
+
+The nine-way confusion matrices show that almost all of the remaining error is one pair. Counts from the 9-way test split:
+
+| model | `Random` called `none` | `none` called `Random` |
+|---|---|---|
+| cnn | 16 / 45 | 7 / 1731 |
+| random forest | 5 / 45 | 60 / 1731 |
+
+The claim in the old limitations section was that this pair "is the hard boundary". Here is the measurement behind it. The die failure ratio is the feature that ought to separate the two classes, and the two distributions overlap:
+
+| class | median failure ratio | 5th pct | 95th pct | 99th pct | max |
+|---|---|---|---|---|---|
+| `Random` | 0.117 | 0.055 | 0.196 | - | - |
+| `none` | 0.013 | - | 0.062 | 0.097 | 0.139 |
+
+* 6.2 % of `none` wafers have a failure ratio above the 5th percentile of `Random`.
+* 33.7 % of `Random` wafers fall below the 99th percentile of `none`.
+
+A classifier shown **only** these two classes, on the same handcrafted features, 5-fold cross-validated over all 300 `Random` maps and 3,000 `none` maps reaches **0.9040 balanced accuracy** (`Random` recall 0.847, `none` recall 0.961). Broken down by failure ratio:
+
+| failure ratio | n `Random` | n `none` | `Random` recall | `none` recall | balanced accuracy |
+|---|---|---|---|---|---|
+| 0.04 - 0.06 | 25 | 97 | 0.160 | 0.887 | 0.523 |
+| 0.06 - 0.08 | 38 | 101 | 0.526 | 0.574 | 0.550 |
+| 0.08 - 0.12 | 93 | 66 | 0.925 | 0.136 | 0.531 |
+
+**Every band where the two classes actually coexist sits at chance**: balanced accuracy 0.52 - 0.55 across all 3 bands, against a 0.50 chance line. The headline 0.904 is therefore not evidence that the pair is separable - it is bought almost entirely by the `ratio < 0.04` region, where every wafer is `none` and there is nothing to get wrong.
+
+The recall columns show what it learned. In 2 of 3 bands one class is called almost perfectly and the other almost never, and the direction **flips** at about 0.08 in failure ratio. That is a one-dimensional threshold, not a classifier: below it everything is `none`, above it everything is `Random`. The band where the two recalls are actually comparable is the band where balanced accuracy is at chance, which is the same statement from the other side.
+
+The handcrafted feature set includes spatial and clustering descriptors, and they buy nothing here. A 5 % clustered background excursion and a 5 % scattered excursion are, at 40x40 resolution with a handful of failing dies, the same picture - and the label depends on the *cause*, which is not in the image.
+
+The practical consequence is stronger than the old caveat, which only guessed that a nine-way classifier was the wrong tool. The measurement says something sharper: **the nine-way model's `Random` F1 of 0.716 is not a capacity problem.** A dedicated two-class model with the same features and no competition from the other seven classes reaches only 0.904 balanced accuracy, and in the band where the decision is actually hard it reaches chance. More capacity, more data or a bigger network would not move that ceiling.
+
+## 8. Most informative handcrafted features
 
 | feature | importance |
 |---|---|
@@ -82,7 +140,7 @@ Re-weighting and focal loss trade a little overall accuracy for a large gain in 
 | `angular_std` | 0.0432 |
 | `n_fail` | 0.0425 |
 
-## 7. Figures
+## 9. Figures
 
 ![Class distribution and failure ratio](../figures/fig01_class_distribution.png)
 
@@ -94,16 +152,20 @@ Re-weighting and focal loss trade a little overall accuracy for a large gain in 
 
 ![CNN confusion matrix](../figures/fig06_confusion_cnn.png)
 
-![CNN training curves](../figures/fig07_training_curves.png)
-
-![Imbalance-strategy comparison](../figures/fig08_imbalance.png)
-
 ![Per-class F1: features vs CNN](../figures/fig09_per_class_f1.png)
 
-## 8. Notes and limitations
+![D4 augmentation: validation curves and per-class F1](../figures/fig10_augmentation.png)
+
+![Imbalance strategies and their convergence](../figures/fig11_imbalance_convergence.png)
+
+![Random vs none: ratio overlap and separability](../figures/fig12_random_vs_none.png)
+
+## 10. Notes and limitations
 
 * The surrogate is *not* a substitute for the benchmark: absolute scores on synthetic maps are still optimistic, because however much noise is added the nine patterns come from explicit geometric primitives rather than from a real process excursion. The point of the repository is the pipeline, the imbalance analysis and the evaluation harness, all of which run unchanged on the real archive.
 * The class balance is more balanced than the published one because of the 300-per-class floor. Accuracy on this data set is therefore not comparable to accuracy quoted on the full WM-811K, where 97.9 % of labelled wafers are `none`.
 * Published CNN baselines on real WM-811K report 90-96 % accuracy with heavy augmentation and much larger networks; this model is deliberately small so it trains in minutes on a laptop CPU.
 * The CNN uses a 3-channel one-hot encoding of the map codes. Feeding the raw 0/1/2 integers as one channel would impose a false ordinal relationship between 'outside the wafer', 'pass die' and 'fail die'.
-* Total runtime: 278 s.
+* Every training run here uses a single seed. The augmentation delta and the imbalance ranking are therefore each one sample from a distribution of possible outcomes; differences under about one point of macro F1 should be read as noise. Running three seeds per configuration would cost three times the CPU time and is the obvious next step.
+* `Random` and `none` are separable in principle only up to the overlap measured in section 7. No architecture change removes that ceiling, because the information is not in the image.
+* Total runtime: 345 s.

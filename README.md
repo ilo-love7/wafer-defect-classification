@@ -82,22 +82,38 @@ pip install -r requirements.txt
 python src/run_all.py
 ```
 
-Expected output (about 5 minutes on a laptop CPU):
+Expected output (about 7 minutes on a laptop CPU, dominated by the nine CNN training
+runs):
 
 ```
-dataset: 13939 wafers  [synthetic surrogate]
+dataset: 13939 wafers  [synthetic surrogate (cached)]
+training CNN (baseline) ...
+training CNN (augmented) ...
+  imbalance variant: plain_ce
+  imbalance variant: class_weight
+  imbalance variant: balanced_resample
+  imbalance variant: focal_loss
 
 === S2 summary ===
 majority       acc=0.8278  macroF1=0.1006
 random_forest  acc=0.9684  macroF1=0.9468
 svm_rbf        acc=0.9345  macroF1=0.9251
 cnn            acc=0.9823  macroF1=0.9350
-imbalance strategies:
-  plain_ce          acc=0.9555 F1=0.7771 minorityRecall=0.744
-  class_weight      acc=0.9321 F1=0.8691 minorityRecall=0.917
-  balanced_resample acc=0.9450 F1=0.9094 minorityRecall=0.958
-  focal_loss        acc=0.9684 F1=0.8641 minorityRecall=0.822
+augmentation: baseline F1=0.9350 -> augmented F1=0.9319 (-0.30 pts)
+imbalance strategies (10 epochs):
+  plain_ce       acc=0.9794 F1=0.9189 minorityRecall=0.886  valF1@6=0.8708 -> final=0.9136
+  class_weight   acc=0.9340 F1=0.8818 minorityRecall=0.936  valF1@6=0.8706 -> final=0.8857
+  balanced_resample acc=0.9680 F1=0.9274 minorityRecall=0.953  valF1@6=0.9087 -> final=0.9153
+  focal_loss     acc=0.9809 F1=0.9246 minorityRecall=0.897  valF1@6=0.8610 -> final=0.9076
+Random vs none:
+  cnn            Random->none 16/45   none->Random 7/1731
+  random_forest  Random->none 5/45   none->Random 60/1731
+  2-class CV: balanced acc=0.9040  (Random recall 0.847, none recall 0.961)
 ```
+
+`python src/run_all.py --report-only` rewrites `reports/report.md` and figures 10-12
+from the committed `reports/results.json` in about a second, so the prose can be
+revised without paying for nine CNN training runs.
 
 ## Results
 
@@ -146,28 +162,118 @@ inversion is exactly what accuracy hides.
 `Random` is the only class either model struggles with, and that is by design: a
 random-failure map is statistically similar to the background noise floor, so it is
 the class where the task becomes genuinely ambiguous. Both models land in the
-0.55–0.72 F1 range there, which is the irreducible error the generator was built to
-produce.
+0.55–0.72 F1 range there. That used to be *asserted* as the irreducible error; the
+[`Random` vs `none`](#random-vs-none-a-model-problem-or-a-data-problem) section below
+now measures it and shows the ambiguity sits at chance level, not merely low.
 
 ### Class-imbalance strategies
 
-Same architecture, same 5 000-wafer subset, 6 epochs each:
+Same architecture, same 5 000-wafer subset, four treatments, **10 epochs each**. Test
+macro F1 is reported at the old 6-epoch budget as well as at the end, because the
+change between the two is the actual finding:
 
-| strategy | accuracy | macro F1 | minority-class recall |
+| strategy | macro F1 @6 | macro F1 final | accuracy final | minority recall final |
+|---|---|---|---|---|
+| plain cross-entropy | 0.8577 | 0.9189 | **0.9794** | 0.886 |
+| class weighting | 0.8694 | 0.8818 | 0.9340 | 0.936 |
+| balanced resampling | **0.9340** | **0.9274** | 0.9680 | **0.953** |
+| focal loss (γ = 2) | 0.8840 | 0.9246 | 0.9809 | 0.897 |
+
+An earlier version of this repo compared the four at **6 epochs** and concluded that
+re-weighting and focal loss "trade a little accuracy for a large gain in minority
+recall". Running the same four to 10 epochs shows that conclusion was an artefact of
+the compute budget:
+
+- **Plain cross-entropy gains the most of any strategy**: +6.1 points of macro F1
+  between epoch 6 and the end (0.8577 → 0.9189). It was not failing — it was still
+  sitting in the majority-class basin, because "always say `none`" is an easy shortcut
+  to learn and an expensive one to unlearn.
+- **The margin collapses.** Balanced resampling leads by 7.6 points at epoch 6 and by
+  0.8 points at the end. Best and worst move from 0.076 apart to 0.046 apart, and the
+  ranking of the middle two strategies flips.
+- Balanced resampling actually *loses* macro F1 between the two budgets (0.9340 →
+  0.9274): past epoch 6 it starts fitting the replicated minority samples.
+
+The honest headline is less exciting than the old one but it is the one the experiment
+supports: **on this data set, training long enough matters far more than which
+imbalance treatment you pick.** Every configuration here is a single seed, so the
+residual 0.046 spread should be read as noise, not as a ranking.
+
+### Data augmentation
+
+Wafer maps have no preferred orientation, so the eight elements of the dihedral group
+D4 — four rotations times an optional mirror — are **label-preserving for every class
+in this taxonomy**. `Edge-Loc` means "localised at the edge", not "at three o'clock",
+so rotating a map does not change its label.
+
+D4 is also the *only* safe family here. A 5-pixel translation turns a `Center` map into
+a `Loc` map, and a 30-degree rotation destroys the axis-aligned `Edge-Ring` geometry —
+either would teach the network a false invariance and force it to unlearn the very
+feature that defines the class. Integer rotations and flips need no interpolation, so
+the die codes stay exactly {0, 1, 2}.
+
+| run | accuracy | macro F1 | seconds |
 |---|---|---|---|
-| plain cross-entropy | 0.9555 | 0.7771 | 0.744 |
-| class weighting | 0.9321 | 0.8691 | 0.917 |
-| balanced resampling | 0.9450 | **0.9094** | **0.958** |
-| focal loss (γ = 2) | **0.9684** | 0.8641 | 0.822 |
+| baseline | 0.9823 | **0.9350** | 80 |
+| D4-augmented | 0.9818 | 0.9319 | 75 |
 
-Plain cross-entropy has the second-highest accuracy and the **worst** macro F1:
-it buys accuracy by ignoring rare classes. Balanced resampling gives up 1.05 points
-of accuracy for **+13.2 points of macro F1 and +21.4 points of minority recall** —
-a trade any fab would take, because a missed `Scratch` signature is a scrapped lot.
+**Augmentation does not help here** — macro F1 moves −0.30 points, with 4 classes
+improving and 4 regressing. That is inside single-seed noise, so the result is "it does
+not hurt", not "it helps".
 
-Focal loss underperforms resampling here. That is a real result, not a bug: with
-only 6 epochs on 5 000 samples, the focal term mostly down-weights easy examples
-without giving the rare classes enough repeated exposure to learn from.
+This is worth stating plainly because the limitation it replaces read as though
+augmentation were an obvious win. At 9.7 k training maps with a 120 k-parameter
+network, this model is **capacity-limited, not data-limited**: it already saturates the
+training distribution, so more views of the same maps buy little. Augmentation pays off
+when the network is large enough to overfit — the regime the published WM-811K
+baselines operate in and this one deliberately does not.
+
+### `Random` vs `none`: a model problem or a data problem?
+
+Almost all of the remaining nine-way error is one pair. Counts from the test split:
+
+| model | `Random` called `none` | `none` called `Random` |
+|---|---|---|
+| CNN | 16 / 45 | 7 / 1731 |
+| random forest | 5 / 45 | 60 / 1731 |
+
+The die failure ratio is the feature that ought to separate them, and the two
+distributions overlap:
+
+| class | median | 5th pct | 95th pct | 99th pct | max |
+|---|---|---|---|---|---|
+| `Random` | 0.117 | 0.055 | 0.196 | — | — |
+| `none` | 0.013 | — | 0.062 | 0.097 | 0.139 |
+
+6.2 % of `none` wafers sit above the 5th percentile of `Random`, and 33.7 % of
+`Random` wafers sit below the 99th percentile of `none`.
+
+A classifier shown **only** these two classes, on the same handcrafted features,
+5-fold cross-validated over all 300 `Random` maps and 3 000 `none` maps, reaches
+**0.904 balanced accuracy** — which sounds like the pair *is* separable. It is not:
+
+| failure ratio | n `Random` | n `none` | `Random` recall | `none` recall | balanced accuracy |
+|---|---|---|---|---|---|
+| 0.04 – 0.06 | 25 | 97 | 0.160 | 0.887 | 0.523 |
+| 0.06 – 0.08 | 38 | 101 | 0.526 | 0.574 | 0.550 |
+| 0.08 – 0.12 | 93 | 66 | 0.925 | 0.136 | 0.531 |
+
+Every band where the two classes actually coexist sits at **chance** (0.52–0.55). The
+0.904 headline is bought almost entirely by the `ratio < 0.04` region, where every
+wafer is `none` and there is nothing to get wrong.
+
+The recall columns are the diagnosis: in two of the three bands one class is called
+almost perfectly and the other almost never, and the direction flips between 0.06 and
+0.08. That is a one-dimensional threshold, not a classifier. The handcrafted features
+include spatial and clustering descriptors and they buy nothing — a 5 % clustered
+background excursion and a 5 % scattered excursion are, at 40×40 resolution with a
+handful of failing dies, the same picture. The label depends on the *cause*, which is
+not in the image.
+
+So the nine-way model's `Random` F1 of 0.716 is **not a capacity problem**. More
+layers, more data or a bigger network would not move that ceiling; a different
+instrument — an anomaly detector, or the process-metadata channels WM-811K does not
+carry — is what would.
 
 ### Most informative descriptors
 
@@ -191,6 +297,10 @@ fact that the classes are defined by spatial pattern, not by yield.
 | One surrogate wafer per failure class | Class distribution: the 79 % `none` problem |
 | ![Random forest confusion matrix](./figures/fig04_confusion_rf.png) | ![CNN confusion matrix](./figures/fig06_confusion_cnn.png) |
 | Random forest confusion matrix | CNN confusion matrix |
+| ![D4 augmentation](./figures/fig10_augmentation.png) | ![Imbalance convergence](./figures/fig11_imbalance_convergence.png) |
+| D4 augmentation: validation curves and per-class test F1 | Imbalance strategies and where each one plateaus |
+| ![Random vs none](./figures/fig12_random_vs_none.png) | ![Per-class F1](./figures/fig09_per_class_f1.png) |
+| **`Random` vs `none`**: the ratio distributions overlap, and separability collapses to chance inside the overlap | Per-class F1: handcrafted features vs CNN |
 
 The full set (9 figures) is in [`figures/`](./figures).
 
@@ -216,15 +326,17 @@ reports/             report.md and results.json
   sampling would give 10 `Donut` maps and 3 `Near-full` out of 12 000, which no
   classifier can learn from. The 300-per-class floor is a modelling decision; set
   `min_per_class=0` in `wafer_synth.generate` for strict proportionality.
-- **No augmentation.** Published CNN baselines use rotation, flip, mixup and much
-  larger networks. This one is deliberately small so the whole study runs in about
-  five minutes on a CPU.
-- **The 5 000-wafer imbalance sweep uses 6 epochs**, so the four strategies are
-  compared under a fixed compute budget rather than at convergence. A longer run
-  would probably narrow the gap between focal loss and resampling.
-- **`Random` vs `none` is the hard boundary** and dominates the error. Any
-  production system would need a separate anomaly detector for that pair rather
-  than a nine-way classifier.
+- **Augmentation is measured, and it does not help.** D4 rotation/flip is applied and
+  benchmarked, and the network is too small for it to matter. Published WM-811K
+  baselines use mixup and much larger backbones; this one is deliberately small so the
+  whole study runs in about seven minutes on a CPU.
+- **The imbalance sweep is one seed per strategy.** It is long enough now (10 epochs,
+  up from 6) that the four curves plateau, but the residual 0.046 macro-F1 spread is
+  still a single sample. Three seeds per configuration is the obvious next step.
+- **`Random` vs `none` is not a modelling problem, and no model fixes it.** Section
+  "`Random` vs `none`" measures the ceiling: inside the failure-ratio overlap the two
+  classes are separable at chance level only, because the label depends on the cause of
+  the excursion, not on the picture.
 
 ## Contributing
 
