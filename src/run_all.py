@@ -268,6 +268,155 @@ def run_imbalance(maps, y, idx_tr, idx_va, idx_te, y_va, y_te) -> dict:
             "imbalance_val_curves_std": std_curves}
 
 
+#: The 300-per-class floor is justified in the report by the claim that
+#: proportional sampling "leaves nothing to learn from".  That is measurable, so
+#: it is measured here rather than asserted.
+PROP_BUDGET = 5000
+PROP_SEEDS = (0, 1, 2)
+
+
+def run_proportional(maps, y, idx_va, y_va, idx_te, y_te) -> dict:
+    """Train on a strictly proportional sample and on the floored one.
+
+    Both arms see **5,000 maps, 10 epochs, the same three seeds, the same
+    validation set and the same test set**.  The only thing that differs is the
+    class mix of the training data - which is exactly the variable the claim is
+    about, so any difference in minority recall is attributable to it.
+
+    Holding the test set fixed at the floored distribution is deliberate.  If
+    the test set were proportional too it would contain about 45 ``Donut`` maps,
+    and a recall estimate on 45 samples has a binomial standard error of ~7
+    points - large enough to hide the effect being measured.  Scoring both arms
+    on the same test set keeps the comparison paired.
+
+    Three arms:
+
+    * ``floored_ce``    - the published protocol, plain cross-entropy.
+    * ``proportional_ce`` - strict proportionality, plain cross-entropy.
+    * ``proportional_cw`` - strict proportionality, inverse-frequency weights.
+
+    The third arm is the interesting one: if reweighting rescues the rare
+    classes, then the floor is a convenience and not a necessity, and the report
+    has to say that instead.
+    """
+    import wafer_synth
+
+    # Independent draw at strict proportionality.  Its maps are never compared
+    # with the floored set's maps, only its class mix is used.
+    p_maps, p_labels = wafer_synth.generate(12000, min_per_class=0, seed=12345)
+    p_y = np.array([CLASSES.index(c) for c in p_labels])
+    p_maps = np.asarray(p_maps, dtype=np.uint8)
+    pool = np.random.default_rng(3).choice(len(p_y), size=PROP_BUDGET,
+                                           replace=False)
+    prop_idx, prop_y = pool, p_y[pool]
+
+    # The floored arm draws from the same 12,000-map pool the main study uses,
+    # minus the validation and test splits - so it is the published protocol
+    # restricted to the same 5,000-map budget as the proportional arm.
+    held = np.zeros(len(y), bool)
+    held[idx_va] = True
+    held[idx_te] = True
+    eligible = np.flatnonzero(~held)
+    floored_pool = np.random.default_rng(1).choice(
+        eligible, size=min(PROP_BUDGET, len(eligible)), replace=False)
+    def mix(idx, labels):
+        c = np.bincount(labels[idx], minlength=len(CLASSES))
+        return {CLASSES[k]: int(c[k]) for k in range(len(CLASSES))}
+
+    arms = [
+        ("floored_ce", maps[floored_pool], y[floored_pool], {}),
+        ("proportional_ce", p_maps[prop_idx], prop_y, {}),
+        ("proportional_cw", p_maps[prop_idx], prop_y, {"cw": True}),
+    ]
+
+    out: dict = {"epochs": IMB_EPOCHS, "seeds": list(PROP_SEEDS),
+                 "budget": PROP_BUDGET,
+                 "mix": {"floored": mix(floored_pool, y),
+                         "proportional": mix(pool, p_y)},
+                 "arms": {}}
+
+    for name, xtr, ytr, opt in arms:
+        kw = {}
+        if opt.get("cw"):
+            c = np.bincount(ytr, minlength=len(CLASSES)).astype(float)
+            kw["class_weight"] = np.where(
+                c > 0, c.sum() / (len(CLASSES) * np.maximum(c, 1)), 0.0)
+        runs = []
+        for sd in PROP_SEEDS:
+            print(f"  proportional arm: {name} (seed {sd})", flush=True)
+            m, _ = wmodels.train_cnn(xtr, ytr, maps[idx_va], y_va,
+                                     epochs=IMB_EPOCHS, batch_size=64, seed=sd,
+                                     **kw)
+            p = wmodels.predict_cnn(m, maps[idx_te])
+            runs.append({
+                "seed": sd,
+                "accuracy": float(accuracy_score(y_te, p)),
+                "macro_f1": float(f1_score(y_te, p, average="macro",
+                                           zero_division=0)),
+                "recall": {CLASSES[k]: float(np.mean(p[y_te == k] == k))
+                           for k in range(len(CLASSES)) if (y_te == k).sum()},
+            })
+        keys = ("accuracy", "macro_f1")
+        agg = {k: float(np.mean([r[k] for r in runs])) for k in keys}
+        agg["std"] = {k: (float(np.std([r[k] for r in runs], ddof=1))
+                          if len(runs) > 1 else 0.0) for k in keys}
+        agg["recall"] = {c: float(np.mean([r["recall"][c] for r in runs]))
+                         for c in runs[0]["recall"]}
+        agg["recall_std"] = {
+            c: (float(np.std([r["recall"][c] for r in runs], ddof=1))
+                if len(runs) > 1 else 0.0)
+            for c in runs[0]["recall"]}
+        out["arms"][name] = agg
+
+    # The second half of the argument needs no training: how much data would
+    # proportional sampling need to put 300 maps in the rarest class?
+    rare = min(PUBLISHED_COUNTS, key=lambda k: PUBLISHED_COUNTS[k] if k != "none"
+               else float("inf"))
+    out["scale_needed"] = {
+        "rarest_class": rare,
+        "published_count": PUBLISHED_COUNTS[rare],
+        "to_reach_300": int(np.ceil(300 * sum(PUBLISHED_COUNTS.values())
+                                    / PUBLISHED_COUNTS[rare])),
+        "published_total": int(sum(PUBLISHED_COUNTS.values())),
+    }
+    return out
+
+
+def plot_proportional(prop: dict) -> None:
+    """Per-class recall: floored training set against proportional ones."""
+    arms = prop["arms"]
+    order = list(arms)
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 3.9))
+    xpos = np.arange(len(CLASSES))
+    w = 0.27
+    for j, name in enumerate(order):
+        r = [arms[name]["recall"][c] for c in CLASSES]
+        e = [arms[name]["recall_std"][c] for c in CLASSES]
+        axes[0].bar(xpos + (j - 1) * w, r, w, label=name, yerr=e, capsize=2.0,
+                    error_kw={"lw": 0.7}, color=[C1, C2, C3][j % 3])
+    axes[0].set_xticks(xpos)
+    axes[0].set_xticklabels(CLASSES, rotation=45, ha="right", fontsize=7.5)
+    axes[0].set_ylabel("test recall")
+    axes[0].set_ylim(0, 1.30)
+    axes[0].legend(fontsize=7.5, ncol=3, loc="upper center")
+    axes[0].set_title(f"(a)  Per-class recall, {prop['budget']:,} training maps,"
+                      f" {prop['epochs']} epochs ({len(prop['seeds'])} seeds)")
+
+    # (b) how many training maps each class actually got - the cause
+    for j, (key, label) in enumerate([("floored", "floored (300/class)"),
+                                      ("proportional", "proportional")]):
+        v = [prop["mix"][key][c] for c in CLASSES]
+        axes[1].bar(xpos + (j - 0.5) * 0.38, v, 0.38, label=label,
+                    color=[C1, C2][j])
+    axes[1].set_yscale("log")
+    axes[1].set_xticks(xpos)
+    axes[1].set_xticklabels(CLASSES, rotation=45, ha="right", fontsize=7.5)
+    axes[1].set_ylabel("training maps (log)")
+    axes[1].legend(fontsize=7.5)
+    axes[1].set_title("(b)  Training-set class mix")
+    save(fig, "fig13_proportional_sampling.png")
+
+
 def plot_imbalance(res: dict) -> None:
     """Test scores per strategy, plus the validation curves that date them."""
     variants = res["imbalance"]
@@ -563,6 +712,13 @@ def main() -> None:
     results.update(run_imbalance(maps, y, idx_tr, idx_va, idx_te, y_va, y_te))
     plot_imbalance(results)
 
+    # ---------------- does the 300-per-class floor matter? ----------------
+    # The floor is justified in the report by a claim about what proportional
+    # sampling would cost.  Measuring it is three CNN arms and ~4 minutes.
+    results["proportional"] = run_proportional(maps, y, idx_va, y_va,
+                                               idx_te, y_te)
+    plot_proportional(results["proportional"])
+
     # ---------------- per-class comparison --------------------------------
     fig, ax = plt.subplots(figsize=(7.4, 3.8))
     xpos = np.arange(len(CLASSES))
@@ -652,7 +808,9 @@ def write_report(res: dict, counts: pd.Series) -> None:
         "`Donut` and 3 `Near-full` maps out of 12,000, which no classifier can "
         "learn from. The floor makes the class balance *more* balanced than the "
         "published one; set `min_per_class=0` in `wafer_synth.generate` for "
-        "strict proportionality.\n")
+        "strict proportionality. Section 6.1 measures what proportional "
+        "sampling actually costs instead of assuming it, and finds that the "
+        "floor cannot be replaced by more data at any realistic scale.\n")
 
     add("## 2. Class distribution\n")
     add("| class | wafers | share |")
@@ -868,6 +1026,139 @@ def write_report(res: dict, counts: pd.Series) -> None:
         "is not resolvable at this sample size. The validation curves below show "
         "where each strategy plateaus, with the old 6-epoch budget marked.\n")
 
+    # ---- is the 300-per-class floor actually necessary? ------------------
+    prop = res.get("proportional")
+    if prop:
+        arms = prop["arms"]
+        budget = prop["budget"]
+        n_seeds_p = len(prop["seeds"])
+        add("### 6.1 Does the 300-per-class floor matter?\n")
+        add("Section 1 says the floor exists because proportional sampling "
+            "\"gives 10 `Donut` and 3 `Near-full` maps, which no classifier can "
+            "learn from\". That is a measurable claim, so it is measured here "
+            "rather than asserted: three CNN arms, each "
+            f"{budget:,} training maps, {prop['epochs']} epochs, "
+            f"{n_seeds_p} seeds, the **same validation set and the same test "
+            "set**. Only the class mix of the training data differs, so any "
+            "difference in minority recall belongs to it.\n")
+        add("| arm | training mix | test macro F1 | accuracy |")
+        add("|---|---|---|---|")
+        for name, v in arms.items():
+            tag = ("300 per class"
+                   if name == "floored_ce"
+                   else "strict proportionality")
+            if name.endswith("_cw"):
+                tag += " + class weights"
+            add(f"| `{name}` | {tag} | {v['macro_f1']:.4f} ± "
+                f"{v['std']['macro_f1']:.4f} | {v['accuracy']:.4f} ± "
+                f"{v['std']['accuracy']:.4f} |")
+        add("")
+        rare = ["Donut", "Near-full", "Scratch", "Random"]
+        add("Per-class test recall, which is where the difference has to show "
+            "up:\n")
+        add("| class | training maps, floored | training maps, proportional | "
+            + " | ".join(f"recall `{n}`" for n in arms) + " |")
+        add("|---|---|---|" + "---|" * len(arms))
+        for c in rare:
+            cells = [f"{arms[n]['recall'][c]:.3f}" for n in arms]
+            add(f"| {c} | {prop['mix']['floored'][c]} | "
+                f"{prop['mix']['proportional'][c]} | " + " | ".join(cells) + " |")
+        add("")
+
+        fl = arms.get("floored_ce")
+        pc = arms.get("proportional_ce")
+        cw = arms.get("proportional_cw")
+        maj = res["models"].get("majority", {})
+        if fl and pc:
+            zeroed = [c for c in fl["recall"] if pc["recall"][c] <= 1e-9]
+            add(f"**The floor is not a convenience, and the reason is counting, "
+                f"not modelling.** At this budget proportional sampling leaves "
+                f"{prop['mix']['proportional']['Donut']} `Donut` and "
+                f"{prop['mix']['proportional']['Near-full']} `Near-full` training "
+                f"maps against {prop['mix']['floored']['Donut']} and "
+                f"{prop['mix']['floored']['Near-full']}. Test macro F1 falls "
+                f"from {fl['macro_f1']:.4f} to {pc['macro_f1']:.4f} — a loss of "
+                f"{fl['macro_f1'] - pc['macro_f1']:.3f}, which is "
+                f"{(fl['macro_f1'] - pc['macro_f1']) / max(pooledf, 1e-9):.0f}× "
+                f"the seed scatter measured in the previous section. "
+                f"{'Four' if len(zeroed) == 4 else len(zeroed)} of the nine "
+                f"classes drop to **exactly zero** "
+                f"recall ({', '.join('`' + c + '`' for c in zeroed)}), and "
+                f"`Loc` falls to {pc['recall']['Loc']:.3f}. That is what a "
+                f"training set with 1–11 examples of a class produces: no "
+                "architecture and no loss function can generalise from pictures "
+                "it has seen once.\n")
+            if maj:
+                add(f"**Accuracy hides all of it.** The proportional arm still "
+                    f"scores {pc['accuracy']:.4f} accuracy against the floored "
+                    f"arm's {fl['accuracy']:.4f} — a difference of only "
+                    f"{(fl['accuracy'] - pc['accuracy']) * 100:.1f} points, "
+                    f"against {(fl['macro_f1'] - pc['macro_f1']) * 100:.0f} points "
+                    f"of macro F1. Worse, a constant \"everything is `none`\" "
+                    f"predictor already scores {maj['accuracy']:.4f} on this test "
+                    f"set, so the proportionally-trained network beats it by "
+                    f"{(pc['accuracy'] - maj['accuracy']) * 100:.1f} points. "
+                    "Anyone who reports accuracy on a 96 %-majority problem will "
+                    "conclude that proportional sampling works fine. It does "
+                    "not; it produces a majority-class detector with a "
+                    "convolutional front end.\n")
+            if cw:
+                add(f"**Re-weighting recovers part of it, and the split is "
+                    f"informative.** `class_weight` on the same proportional data "
+                    f"lifts macro F1 from {pc['macro_f1']:.4f} to "
+                    f"{cw['macro_f1']:.4f} — "
+                    f"{(cw['macro_f1'] - pc['macro_f1']) / (fl['macro_f1'] - pc['macro_f1']) * 100:.0f} % "
+                    f"of the gap back — at essentially no accuracy cost "
+                    f"({pc['accuracy']:.4f} → {cw['accuracy']:.4f}). So the "
+                    "standard first response to imbalance is not useless here, "
+                    "which is worth saying because the easy version of this "
+                    "argument claims it is. What it recovers depends on how many "
+                    "examples exist:\n")
+                add("| class | training maps (proportional) | recall, plain CE | "
+                    "recall, + class weights |")
+                add("|---|---|---|---|")
+                for c in sorted(rare + ["Loc"],
+                                key=lambda c: prop["mix"]["proportional"][c]):
+                    add(f"| {c} | {prop['mix']['proportional'][c]} | "
+                        f"{pc['recall'][c]:.3f} | {cw['recall'][c]:.3f} |")
+                add("")
+                add(f"`Near-full`, with a single training map, stays at exactly "
+                    f"{cw['recall']['Near-full']:.3f}: a weight of "
+                    f"{len(CLASSES)} on one picture shows the network one "
+                    "picture, nine times more expensively. From a handful of "
+                    "examples upward re-weighting starts to work, and the "
+                    "recovered values are not monotone in the count — `Random` "
+                    "returns to 0.911 from 7 maps while `Loc` reaches only "
+                    "0.444 from 30 — so what a class needs is a threshold, not a "
+                    "formula. The floor at 300 is comfortably above that "
+                    "threshold; proportional sampling at any budget this study "
+                    "can afford is comfortably below it.\n")
+
+        sc = prop.get("scale_needed")
+        if sc:
+            add(f"**How much data proportional sampling would need.** The floor "
+                f"is not avoidable by collecting more — it is avoidable only by "
+                f"over-sampling. `{sc['rarest_class']}` is "
+                f"{sc['published_count']} of the "
+                f"{sc['published_total']:,} labelled WM-811K wafers "
+                f"({sc['published_count'] / sc['published_total'] * 100:.3f} %). "
+                f"To reach 300 maps of it *by proportional sampling alone* you "
+                f"would need **{sc['to_reach_300']:,} wafers**, which is "
+                f"{sc['to_reach_300'] / sc['published_total']:.1f}× the entire "
+                "published corpus. The floor is therefore not a shortcut around "
+                "a data-collection problem; it is the only available answer to "
+                "one.\n")
+
+        add("**What the floor costs, stated plainly.** Both arms above are "
+            "scored on a test set that carries the *floored* class mix, so "
+            "neither number is the accuracy a model would reach on a real "
+            "proportional wafer stream — where 96 % of maps are `none`, a "
+            "constant predictor would score about 0.96, and the useful question "
+            "stops being \"how accurate\" and becomes \"at what false-alarm "
+            "rate\". The study trades deployment realism for the ability to "
+            "measure per-class behaviour at all. Section 7 is where that trade "
+            "bites: it measures the `Random`/`none` overlap on the real "
+            "proportions instead of assuming it away.\n")
 
     add("## 7. `Random` vs `none`: a model problem or a data problem?\n")
     rv = res["random_vs_none"]
@@ -975,6 +1266,9 @@ def write_report(res: dict, counts: pd.Series) -> None:
         ("fig10_augmentation.png", "D4 augmentation: validation curves and per-class F1"),
         ("fig11_imbalance_convergence.png", "Imbalance strategies and their convergence"),
         ("fig12_random_vs_none.png", "Random vs none: ratio overlap and separability"),
+        ("fig13_proportional_sampling.png",
+         "Proportional vs floored training data: per-class recall and the class "
+         "mix that causes it"),
     ]:
         add(f"![{cap}](../figures/{name})\n")
 
@@ -1029,6 +1323,8 @@ def report_only() -> None:
         plot_augmentation(res["augmentation"])
     if res.get("imbalance_val_curves"):
         plot_imbalance(res)
+    if res.get("proportional"):
+        plot_proportional(res["proportional"])
 
     # fig12 also needs the per-wafer ratios; the dataset is cached, so this is
     # cheap.
@@ -1042,6 +1338,37 @@ def report_only() -> None:
           f"({len(res['models'])} models, {len(res['imbalance'])} variants)")
 
 
+def proportional_only() -> None:
+    """Add the proportional-sampling experiment to an existing ``results.json``.
+
+    Nine CNN runs (3 arms x 3 seeds) rather than the full seventeen-plus, so the
+    measurement can be repeated while the rest of the study is left alone. The
+    dataset is cached, so re-deriving the splits costs nothing.
+    """
+    res = json.loads((REPORT / "results.json").read_text(encoding="utf-8"))
+    ds = wdata.load(n_synthetic=12000)
+    maps, y = ds.as_arrays(size=40)
+    idx = np.arange(len(maps))
+    idx_tr, idx_tmp, y_tr, y_tmp = train_test_split(
+        idx, y, test_size=0.3, stratify=y, random_state=0)
+    idx_va, idx_te, y_va, y_te = train_test_split(
+        idx_tmp, y_tmp, test_size=0.5, stratify=y_tmp, random_state=0)
+
+    res["proportional"] = run_proportional(maps, y, idx_va, y_va, idx_te, y_te)
+    (REPORT / "results.json").write_text(json.dumps(res, indent=2),
+                                         encoding="utf-8")
+    plot_proportional(res["proportional"])
+
+    counts = pd.Series(res["dataset"]["class_counts"]).reindex(CLASSES).fillna(0)
+    write_report(res, counts)
+    p = res["proportional"]
+    print(f"proportional: floored F1={p['arms']['floored_ce']['macro_f1']:.4f}  "
+          f"proportional F1={p['arms']['proportional_ce']['macro_f1']:.4f}  "
+          f"proportional+cw F1={p['arms']['proportional_cw']['macro_f1']:.4f}")
+    print(f"  Near-full recall: " + "  ".join(
+        f"{k}={v['recall']['Near-full']:.3f}" for k, v in p["arms"].items()))
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1049,5 +1376,13 @@ if __name__ == "__main__":
     ap.add_argument("--report-only", action="store_true",
                     help="rebuild reports/report.md from reports/results.json "
                          "without retraining (figures are left untouched)")
+    ap.add_argument("--proportional-only", action="store_true",
+                    help="re-run only the proportional-sampling experiment "
+                         "(3 arms x 3 seeds) and merge it into results.json")
     args = ap.parse_args()
-    report_only() if args.report_only else main()
+    if args.report_only:
+        report_only()
+    elif args.proportional_only:
+        proportional_only()
+    else:
+        main()

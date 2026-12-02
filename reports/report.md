@@ -14,7 +14,7 @@ Two deliberate departures from a naive generator, both because a clean one makes
 
 1. **Noise.** A deterministic geometric pattern is perfectly separable - a random forest scores 100 % on it, which measures nothing. The generator layers four sources of difficulty on top of the geometry: per-die background failures (1.2 %), pattern dropout (18 % of pattern dies behave like background), spatially correlated clustering, and 10 % of maps carrying a second weaker pattern from a genuinely confusable class. Maps are also randomly rotated and mirrored, because a wafer map has no canonical orientation.
 
-2. **A 300-per-class floor.** Proportional sampling alone gives 10 `Donut` and 3 `Near-full` maps out of 12,000, which no classifier can learn from. The floor makes the class balance *more* balanced than the published one; set `min_per_class=0` in `wafer_synth.generate` for strict proportionality.
+2. **A 300-per-class floor.** Proportional sampling alone gives 10 `Donut` and 3 `Near-full` maps out of 12,000, which no classifier can learn from. The floor makes the class balance *more* balanced than the published one; set `min_per_class=0` in `wafer_synth.generate` for strict proportionality. Section 6.1 measures what proportional sampling actually costs instead of assuming it, and finds that the floor cannot be replaced by more data at any realistic scale.
 
 ## 2. Class distribution
 
@@ -96,6 +96,45 @@ The honest caveat is what these 3 seeds do *not* cover. The 5,000-wafer subset a
 
 The practical reading: at 10 epochs the four treatments land inside a 0.034 band of macro F1, which is narrower than the accuracy each of them costs or buys. So the choice should be made on *which error* you can afford — the recall-oriented arms really do convert accuracy into minority recall — and not on macro F1, where the ranking is not resolvable at this sample size. The validation curves below show where each strategy plateaus, with the old 6-epoch budget marked.
 
+### 6.1 Does the 300-per-class floor matter?
+
+Section 1 says the floor exists because proportional sampling "gives 10 `Donut` and 3 `Near-full` maps, which no classifier can learn from". That is a measurable claim, so it is measured here rather than asserted: three CNN arms, each 5,000 training maps, 10 epochs, 3 seeds, the **same validation set and the same test set**. Only the class mix of the training data differs, so any difference in minority recall belongs to it.
+
+| arm | training mix | test macro F1 | accuracy |
+|---|---|---|---|
+| `floored_ce` | 300 per class | 0.9156 ± 0.0054 | 0.9783 ± 0.0011 |
+| `proportional_ce` | strict proportionality | 0.3102 ± 0.0065 | 0.8843 ± 0.0013 |
+| `proportional_cw` | strict proportionality + class weights | 0.5649 ± 0.0362 | 0.8930 ± 0.0089 |
+
+Per-class test recall, which is where the difference has to show up:
+
+| class | training maps, floored | training maps, proportional | recall `floored_ce` | recall `proportional_ce` | recall `proportional_cw` |
+|---|---|---|---|---|---|
+| Donut | 107 | 3 | 1.000 | 0.000 | 0.356 |
+| Near-full | 109 | 1 | 1.000 | 0.000 | 0.000 |
+| Scratch | 114 | 11 | 0.993 | 0.000 | 0.304 |
+| Random | 121 | 7 | 0.578 | 0.000 | 0.911 |
+
+**The floor is not a convenience, and the reason is counting, not modelling.** At this budget proportional sampling leaves 3 `Donut` and 1 `Near-full` training maps against 107 and 109. Test macro F1 falls from 0.9156 to 0.3102 — a loss of 0.605, which is 120× the seed scatter measured in the previous section. Four of the nine classes drop to **exactly zero** recall (`Donut`, `Near-full`, `Random`, `Scratch`), and `Loc` falls to 0.007. That is what a training set with 1–11 examples of a class produces: no architecture and no loss function can generalise from pictures it has seen once.
+
+**Accuracy hides all of it.** The proportional arm still scores 0.8843 accuracy against the floored arm's 0.9783 — a difference of only 9.4 points, against 61 points of macro F1. Worse, a constant "everything is `none`" predictor already scores 0.8278 on this test set, so the proportionally-trained network beats it by 5.6 points. Anyone who reports accuracy on a 96 %-majority problem will conclude that proportional sampling works fine. It does not; it produces a majority-class detector with a convolutional front end.
+
+**Re-weighting recovers part of it, and the split is informative.** `class_weight` on the same proportional data lifts macro F1 from 0.3102 to 0.5649 — 42 % of the gap back — at essentially no accuracy cost (0.8843 → 0.8930). So the standard first response to imbalance is not useless here, which is worth saying because the easy version of this argument claims it is. What it recovers depends on how many examples exist:
+
+| class | training maps (proportional) | recall, plain CE | recall, + class weights |
+|---|---|---|---|
+| Near-full | 1 | 0.000 | 0.000 |
+| Donut | 3 | 0.000 | 0.356 |
+| Random | 7 | 0.000 | 0.911 |
+| Scratch | 11 | 0.000 | 0.304 |
+| Loc | 30 | 0.007 | 0.444 |
+
+`Near-full`, with a single training map, stays at exactly 0.000: a weight of 9 on one picture shows the network one picture, nine times more expensively. From a handful of examples upward re-weighting starts to work, and the recovered values are not monotone in the count — `Random` returns to 0.911 from 7 maps while `Loc` reaches only 0.444 from 30 — so what a class needs is a threshold, not a formula. The floor at 300 is comfortably above that threshold; proportional sampling at any budget this study can afford is comfortably below it.
+
+**How much data proportional sampling would need.** The floor is not avoidable by collecting more — it is avoidable only by over-sampling. `Near-full` is 149 of the 664,264 labelled WM-811K wafers (0.022 %). To reach 300 maps of it *by proportional sampling alone* you would need **1,337,445 wafers**, which is 2.0× the entire published corpus. The floor is therefore not a shortcut around a data-collection problem; it is the only available answer to one.
+
+**What the floor costs, stated plainly.** Both arms above are scored on a test set that carries the *floored* class mix, so neither number is the accuracy a model would reach on a real proportional wafer stream — where 96 % of maps are `none`, a constant predictor would score about 0.96, and the useful question stops being "how accurate" and becomes "at what false-alarm rate". The study trades deployment realism for the ability to measure per-class behaviour at all. Section 7 is where that trade bites: it measures the `Random`/`none` overlap on the real proportions instead of assuming it away.
+
 ## 7. `Random` vs `none`: a model problem or a data problem?
 
 The nine-way confusion matrices show that almost all of the remaining error is one pair. Counts from the 9-way test split:
@@ -165,6 +204,8 @@ The practical consequence is stronger than the old caveat, which only guessed th
 ![Imbalance strategies and their convergence](../figures/fig11_imbalance_convergence.png)
 
 ![Random vs none: ratio overlap and separability](../figures/fig12_random_vs_none.png)
+
+![Proportional vs floored training data: per-class recall and the class mix that causes it](../figures/fig13_proportional_sampling.png)
 
 ## 10. Notes and limitations
 

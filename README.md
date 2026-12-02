@@ -64,7 +64,8 @@ real archive.
 - **Four imbalance strategies** under identical conditions — plain cross-entropy,
   class weighting, balanced resampling, focal loss — each trained under three seeds,
   because the single-seed version could not tell a ranking from a re-initialisation.
-- **Nine figures** including confusion matrices and per-class F1 comparisons.
+- **Ten figures** including confusion matrices, per-class F1 comparisons, and the
+  proportional-vs-floored sampling measurement.
 
 ## Install
 
@@ -224,6 +225,51 @@ size. The caveat: the subset and the resample draw are held fixed across seeds, 
 initialisation and batch order vary; the resampled arm has one fewer variance source
 than it really has, and its interval is a lower bound.
 
+### Does the 300-per-class floor matter?
+
+The generator puts a floor of 300 maps under every class, and the Limitations section
+justifies it by claiming that proportional sampling "leaves nothing to learn from". That
+is measurable, so it is measured: three CNN arms, each 5 000 training maps, 10 epochs,
+three seeds, **the same validation set and the same test set**. Only the training class
+mix changes.
+
+| arm | training mix | test macro F1 | accuracy |
+|---|---|---|---|
+| `floored_ce` | 300 per class | **0.9156** ± 0.0054 | **0.9783** ± 0.0011 |
+| `proportional_ce` | strict proportionality | 0.3102 ± 0.0065 | 0.8843 ± 0.0013 |
+| `proportional_cw` | proportionality + class weights | 0.5649 ± 0.0362 | 0.8930 ± 0.0089 |
+
+| class | training maps, floored | training maps, proportional | recall, plain CE | recall, + class weights |
+|---|---|---|---|---|
+| `Donut` | 107 | 3 | 0.000 | 0.356 |
+| `Near-full` | 109 | 1 | 0.000 | 0.000 |
+| `Random` | 121 | 7 | 0.000 | 0.911 |
+| `Scratch` | 114 | 11 | 0.000 | 0.304 |
+| `Loc` | 108 | 30 | 0.007 | 0.444 |
+
+- **The floor is counting, not modelling.** Macro F1 drops 0.605 — 120× the seed
+  scatter — and four of the nine classes fall to *exactly zero* recall. With one to
+  eleven examples of a class, no architecture and no loss function can generalise.
+- **Accuracy hides all of it.** The proportional arm still scores 0.8843 against
+  0.9783: a 9.4-point difference where macro F1 shows 61 points. A constant
+  "everything is `none`" predictor already scores 0.8278 on this test set, so the
+  proportionally-trained network beats it by 5.6 points. Reporting accuracy on a 96 %
+  majority problem will make proportional sampling look fine. It is not fine; it is a
+  majority-class detector with a convolutional front end.
+- **Re-weighting recovers 42 % of the gap** (0.3102 → 0.5649) at no accuracy cost, so
+  the standard first response to imbalance is not useless here. What it recovers is not
+  monotone in the count — `Random` returns to 0.911 from 7 maps, `Loc` only to 0.444
+  from 30 — but `Near-full` with a single map stays at exactly 0.000. A class needs a
+  threshold, not a formula.
+- **More data will not fix it.** `Near-full` is 149 of the 664 264 labelled WM-811K
+  wafers (0.022 %). Reaching 300 maps of it *by proportional sampling alone* would need
+  **1 337 445 wafers** — 2.0× the entire published corpus. The floor is not a shortcut
+  around a data-collection problem; it is the only answer to one.
+
+The cost is that both arms are scored on a *floored* test set, so neither accuracy is
+what a model would reach on a real proportional wafer stream. See
+[`fig13_proportional_sampling.png`](./figures/fig13_proportional_sampling.png).
+
 ### Data augmentation
 
 Wafer maps have no preferred orientation, so the eight elements of the dihedral group
@@ -326,8 +372,10 @@ fact that the classes are defined by spatial pattern, not by yield.
 | D4 augmentation: validation curves and per-class test F1 | Imbalance strategies, mean ± 1 sd over three seeds, and where each one plateaus |
 | ![Random vs none](./figures/fig12_random_vs_none.png) | ![Per-class F1](./figures/fig09_per_class_f1.png) |
 | **`Random` vs `none`**: the ratio distributions overlap, and separability collapses to chance inside the overlap | Per-class F1: handcrafted features vs CNN |
+| ![Proportional vs floored](./figures/fig13_proportional_sampling.png) | |
+| Proportional vs floored training data: per-class recall, and the class mix that causes it | |
 
-The full set (9 figures) is in [`figures/`](./figures).
+The full set (10 figures) is in [`figures/`](./figures).
 
 ## Repository layout
 
@@ -337,7 +385,7 @@ src/
   data.py            WM-811K loader + surrogate fallback, fixed-grid resampling
   features.py        43 handcrafted descriptors
   models.py          majority / RF / SVM baselines, WaferCNN, focal loss
-  run_all.py         EDA, model comparison, imbalance sweep, 9 figures, report
+  run_all.py         EDA, model comparison, imbalance sweep, 10 figures, report
 figures/             generated .png files
 reports/             report.md and results.json
 ```
@@ -347,10 +395,13 @@ reports/             report.md and results.json
 - **The data is synthetic.** However much noise is added, the nine patterns come
   from explicit geometric primitives rather than a real process excursion. Absolute
   scores here are not comparable to scores on the full WM-811K.
-- **The class balance is more balanced than the published one.** Proportional
-  sampling would give 10 `Donut` maps and 3 `Near-full` out of 12 000, which no
-  classifier can learn from. The 300-per-class floor is a modelling decision; set
-  `min_per_class=0` in `wafer_synth.generate` for strict proportionality.
+- **The class balance is more balanced than the published one, and that is now
+  measured rather than asserted.** Proportional sampling would give 3 `Donut` and 1
+  `Near-full` maps per 5 000, and the measured cost is 0.605 of macro F1 — while
+  accuracy barely moves, which is exactly why the claim needed measuring. The
+  300-per-class floor is a modelling decision; set `min_per_class=0` in
+  `wafer_synth.generate` for strict proportionality. Both arms are scored on a floored
+  test set, so neither number transfers to a production wafer stream.
 - **Augmentation is measured, and it does not help.** D4 rotation/flip is applied and
   benchmarked, and the network is too small for it to matter. Published WM-811K
   baselines use mixup and much larger backbones; this one is deliberately small so the

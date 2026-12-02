@@ -192,7 +192,13 @@ def generate(n_total: int = 12000, shape: int = 40, seed: int = 0,
     WM-811K only has 555 ``Donut`` maps to begin with.  ``min_per_class`` puts a
     floor under the rare classes so the study is meaningful; the resulting class
     balance is therefore *more* balanced than the published one, and the report
-    says so.  Set ``min_per_class=0`` for strict proportionality.
+    says so.
+
+    ``min_per_class=0`` gives strict proportionality.  The floor that remains is
+    1, not 0, so that no class vanishes entirely and downstream stratified
+    splits keep working - the earlier version hard-coded 12 here, which made the
+    "strict" setting quietly non-proportional (``Donut`` and ``Near-full`` both
+    came out at 12 instead of 10 and 3).
     """
     rng = np.random.default_rng(seed)
     total_published = sum(PUBLISHED_COUNTS.values())
@@ -200,7 +206,7 @@ def generate(n_total: int = 12000, shape: int = 40, seed: int = 0,
     labels: List[str] = []
     for cls, count in PUBLISHED_COUNTS.items():
         n_cls = int(round(n_total * count / total_published))
-        n_cls = max(min_per_class, n_cls, 12)
+        n_cls = max(min_per_class, n_cls, 1)
         for _ in range(n_cls):
             maps.append(make_wafer(cls, rng, shape))
             labels.append(cls)
